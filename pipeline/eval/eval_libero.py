@@ -17,6 +17,7 @@ import time
 from unittest.mock import patch
 
 from pipeline.common.config import WORKSPACE
+from pipeline.common.metrics import extract_server_infer_ms, summarize_rpc_samples
 from pipeline.common.reporting import artifact_directory, emit_report
 from pipeline.eval.runtime import add_runtime_arguments, dispatch_simulation
 from pipeline.inference.policy_rpc import read_server_metadata
@@ -202,6 +203,7 @@ def run_parallel_evaluation(args, output):
     child_env = os.environ.copy()
     child_env["OMP_NUM_THREADS"] = "1"
     child_env["LP_NUM_THREADS"] = "1"
+    child_env["OPENPI_RECORD_RPC_SAMPLES"] = "1"
     if args.render_backend == "osmesa":
         child_env["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -249,6 +251,11 @@ def run_parallel_evaluation(args, output):
                 "task_success_rate": None,
                 "error": f"Worker exited with code {returncode} without result.json: {tail}",
             }
+        rpc_samples_path = task_dir / "rpc_samples.json"
+        task_rpc_samples = []
+        if rpc_samples_path.is_file():
+            task_rpc_samples = json.loads(rpc_samples_path.read_text(encoding="utf-8"))
+            rpc_samples_path.unlink()
         summary = {
             "task_id": task_id,
             "status": task_report.get("status", "FAIL"),
@@ -258,17 +265,21 @@ def run_parallel_evaluation(args, output):
             "task_success_rate": task_report.get("task_success_rate"),
             "elapsed_seconds": task_report.get("elapsed_seconds", task_elapsed),
         }
+        if task_report.get("rpc_timing") is not None:
+            summary["rpc_timing"] = task_report["rpc_timing"]
         if task_report.get("error"):
             summary["error"] = task_report["error"]
-        return summary, task_dir
+        return summary, task_dir, task_rpc_samples
 
     task_results = []
+    all_rpc_samples = []
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
             futures = {executor.submit(run_task, task_id): task_id for task_id in range(num_tasks)}
             completed = 0
             for future in concurrent.futures.as_completed(futures):
-                summary, task_dir = future.result()
+                summary, task_dir, task_rpc_samples = future.result()
+                all_rpc_samples.extend(task_rpc_samples)
                 completed += 1
                 logging.info(
                     "Task %d (%d/%d) finished: status=%s, rate=%s, elapsed=%.1fs",
@@ -284,8 +295,11 @@ def run_parallel_evaluation(args, output):
                             shutil.move(str(mp4), str(dst_videos / mp4.name))
                 task_results.append(summary)
         task_results.sort(key=lambda item: item["task_id"])
+        raw_elapsed = time.monotonic() - started
+        elapsed = round(raw_elapsed, 3)
         report["tasks"] = task_results
-        report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        report["elapsed_seconds"] = elapsed
+        report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
         failures = [
             item for item in task_results
             if item["returncode"] != 0 or item["status"] != "PASS" or item["episodes_completed"] != args.trials
@@ -295,11 +309,13 @@ def run_parallel_evaluation(args, output):
             raise RuntimeError(f"Parallel LIBERO tasks failed: {failed_ids}")
         total_episodes = sum(item["episodes_completed"] for item in task_results)
         total_succeeded = sum(item["episodes_succeeded"] for item in task_results)
+        episodes_per_min = round(total_episodes / (raw_elapsed / 60.0), 3) if raw_elapsed > 0 else None
         report.update(
             status="PASS",
             episodes_completed=total_episodes,
             episodes_succeeded=total_succeeded,
             task_success_rate=total_succeeded / total_episodes,
+            episodes_per_min=episodes_per_min,
             scope="Parallel task evaluation completed; PASS describes execution, not policy quality",
         )
     except BaseException as error:
@@ -349,6 +365,7 @@ def run_evaluation(args, output):
             seed=args.seed,
             video_out_path=str(output / "videos"),
         )
+        rpc_samples = []
         with contextlib.ExitStack() as stack:
             if args.task_id is not None:
                 real_get_benchmark_dict = official.benchmark.get_benchmark_dict
@@ -361,7 +378,33 @@ def run_evaluation(args, output):
                 stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", filtered_benchmark_dict))
             if args.no_videos and hasattr(official, "imageio"):
                 stack.enter_context(patch.object(official.imageio, "mimwrite", lambda *a, **kw: None))
+            if (hasattr(official, "_websocket_client_policy")
+                    and hasattr(official._websocket_client_policy, "WebsocketClientPolicy")):
+                real_client_cls = official._websocket_client_policy.WebsocketClientPolicy
+
+                def timed_client_factory(*client_args, **client_kwargs):
+                    inner = real_client_cls(*client_args, **client_kwargs)
+
+                    class _TimedClient:
+                        def infer(self, obs):
+                            infer_started = time.perf_counter()
+                            response = inner.infer(obs)
+                            client_rtt_ms = (time.perf_counter() - infer_started) * 1000.0
+                            rpc_samples.append([client_rtt_ms, extract_server_infer_ms(response)])
+                            return response
+
+                        def __getattr__(self, name):
+                            return getattr(inner, name)
+
+                    return _TimedClient()
+
+                stack.enter_context(
+                    patch.object(official._websocket_client_policy, "WebsocketClientPolicy", timed_client_factory)
+                )
             official.eval_libero(eval_args)
+        report["rpc_timing"] = summarize_rpc_samples(rpc_samples)
+        if os.environ.get("OPENPI_RECORD_RPC_SAMPLES") == "1" and rpc_samples:
+            (output / "rpc_samples.json").write_text(json.dumps(rpc_samples), encoding="utf-8")
         if capture.errors:
             raise RuntimeError("Official evaluator logged runtime errors; these are not task failures")
         if capture.total_episodes != expected_episodes or capture.success_rate is None:
@@ -371,12 +414,16 @@ def run_evaluation(args, output):
             if capture.total_successes is not None
             else round(capture.success_rate * capture.total_episodes)
         )
+        raw_elapsed = time.monotonic() - started
+        elapsed = round(raw_elapsed, 3)
+        episodes_per_min = round(capture.total_episodes / (raw_elapsed / 60.0), 3) if raw_elapsed > 0 else None
         report.update(
             status="PASS",
             episodes_completed=capture.total_episodes,
             episodes_succeeded=episodes_succeeded,
             task_success_rate=capture.success_rate,
-            elapsed_seconds=round(time.monotonic() - started, 3),
+            elapsed_seconds=elapsed,
+            episodes_per_min=episodes_per_min,
             scope="Evaluation completed; PASS describes execution, not policy quality",
         )
     except Exception as error:

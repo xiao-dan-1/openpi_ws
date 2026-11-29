@@ -27,7 +27,8 @@ class PipelineEntrypointsTest(unittest.TestCase):
         modules = [
             "pipeline.train.run", "pipeline.train.benchmark_batch",
             "pipeline.inference.serve_policy", "pipeline.inference.local_docker_serve",
-            "pipeline.inference.check_policy", "pipeline.eval.eval_libero",
+            "pipeline.inference.check_policy", "pipeline.inference.benchmark_policy",
+            "pipeline.eval.eval_libero", "pipeline.eval.benchmark_l1",
             "pipeline.eval.check_simulation", "pipeline.data.compute_norm_stats",
             "pipeline.data.check_config",
             "pipeline.q5.prepare_data", "pipeline.q5.check_config", "pipeline.q5.check_model", "pipeline.q5.evaluate_validation", "pipeline.q5.train", "pipeline.q5.benchmark_fsdp",
@@ -70,7 +71,10 @@ class PipelineEntrypointsTest(unittest.TestCase):
             ("pipeline.q5.benchmark_fsdp", ["--gpus", "0", "--fsdp-devices", "1", "--timing-mode", "unknown"]),
             ("pipeline.inference.serve_policy", ["--gpu", "0", "--policy.config", "unknown", "--policy.dir", "checkpoints/demo"]),
             ("pipeline.inference.local_docker_serve", ["--memory-fraction", "1"]),
+            ("pipeline.inference.benchmark_policy", ["--port", "0"]),
+            ("pipeline.inference.benchmark_policy", ["--concurrency", "0"]),
             ("pipeline.eval.eval_libero", ["--host", "127.0.0.1", "--port", "8000", "--trials", "0"]),
+            ("pipeline.eval.benchmark_l1", ["--workers", "0"]),
             ("pipeline.data.compute_norm_stats", ["--batch-size", "0"]),
             ("pipeline.train.benchmark_batch", ["--gpu", "0", "--num-workers", "-1", "--plan"]),
         ]

@@ -358,6 +358,95 @@ class EvalEntrypointTests(unittest.TestCase):
             self.assertEqual(saved["tasks"][3]["status"], "FAIL")
             self.assertEqual(saved["tasks"][3]["returncode"], 1)
 
+    def test_run_evaluation_records_rpc_timing_and_episodes_per_min(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            class FakeClient:
+                def __init__(self, host, port):
+                    self.host = host
+                    self.port = port
+
+                def infer(self, obs):
+                    return {"actions": [[0.0] * 7] * 10, "server_timing": {"infer_ms": 12.5}}
+
+            fake_ws_mod = SimpleNamespace(WebsocketClientPolicy=FakeClient)
+
+            def evaluate(args):
+                client = fake_ws_mod.WebsocketClientPolicy(args.host, args.port)
+                for _ in range(3):
+                    client.infer({"observation/state": [0.0] * 8})
+                logging.info("# successes: 10 (100.0%%)")
+                logging.info("Total episodes: 10")
+                logging.info("Total success rate: 1.0")
+
+            official = SimpleNamespace(
+                Args=SimpleNamespace,
+                _websocket_client_policy=fake_ws_mod,
+                eval_libero=evaluate,
+            )
+            spec = SimpleNamespace(name="_pipeline_libero_evaluator", loader=SimpleNamespace(exec_module=lambda m: None))
+            console = io.StringIO()
+            argv = ["eval_libero", "--host", "127.0.0.1", "--port", "8000", "--trials", "1"]
+            with mock.patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stdout(console), \
+                 mock.patch.object(eval_libero, "WORKSPACE", root), \
+                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(eval_libero, "prepare_simulation"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
+                 mock.patch("importlib.util.spec_from_file_location", return_value=spec), \
+                 mock.patch("importlib.util.module_from_spec", return_value=official):
+                eval_libero.main()
+
+            report = json.loads(console.getvalue())
+            self.assertEqual(report["status"], "PASS")
+            self.assertIsNotNone(report["episodes_per_min"])
+            self.assertEqual(report["rpc_timing"]["requests"], 3)
+            self.assertEqual(report["rpc_timing"]["server_infer_ms"]["p50"], 12.5)
+            self.assertEqual(report["rpc_timing"]["client_rtt_ms"]["count"], 3)
+            self.assertEqual(report["rpc_timing"]["network_overhead_ms"]["count"], 3)
+
+    def test_parallel_workers_aggregate_and_cleanup_rpc_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "parallel_rpc"
+            sample_paths = []
+
+            def fake_popen(cmd, **kwargs):
+                self.assertEqual(kwargs["env"].get("OPENPI_RECORD_RPC_SAMPLES"), "1")
+                tid = int(cmd[cmd.index("--task-id") + 1])
+                task_dir = Path(cmd[cmd.index("--output-dir") + 1])
+                task_dir.mkdir(parents=True)
+                samples_file = task_dir / "rpc_samples.json"
+                samples_file.write_text(json.dumps([[20.0 + tid, 10.0]]))
+                sample_paths.append(samples_file)
+                (task_dir / "result.json").write_text(json.dumps({
+                    "status": "PASS",
+                    "task_id": tid,
+                    "episodes_completed": 1,
+                    "episodes_succeeded": 1,
+                    "task_success_rate": 1.0,
+                    "elapsed_seconds": 0.5,
+                    "rpc_timing": {"requests": 1},
+                }))
+                return SimpleNamespace(wait=lambda: 0, poll=lambda: 0, terminate=lambda: None, kill=lambda: None)
+
+            argv = ["eval_libero", "--host", "127.0.0.1", "--port", "8000", "--trials", "1", "--workers", "2",
+                    "--no-videos", "--output-dir", str(output)]
+            with mock.patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
+                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=fake_popen):
+                eval_libero.main()
+
+            saved = json.loads((output / "result.json").read_text())
+            self.assertEqual(saved["status"], "PASS")
+            self.assertEqual(saved["rpc_timing"]["requests"], 10)
+            self.assertEqual(saved["rpc_timing"]["server_infer_ms"]["p50"], 10.0)
+            self.assertEqual(saved["rpc_timing"]["client_rtt_ms"]["mean"], 24.5)
+            self.assertIsNotNone(saved["episodes_per_min"])
+            self.assertTrue(all(not path.exists() for path in sample_paths))
+
 
 if __name__ == "__main__":
     unittest.main()
