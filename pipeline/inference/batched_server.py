@@ -11,14 +11,17 @@ logger = logging.getLogger(__name__)
 
 
 def compiled_buckets(max_batch_size):
-    """Return sorted compiled batch-size buckets up to max_batch_size."""
+    """Return sorted power-of-two compiled batch-size buckets up to max_batch_size."""
     if max_batch_size < 1:
         raise ValueError("max_batch_size must be >= 1")
-    if max_batch_size == 1:
-        return [1]
-    if max_batch_size <= 4:
-        return [1, max_batch_size]
-    return [1, 4, max_batch_size]
+    buckets = []
+    size = 1
+    while size <= max_batch_size:
+        buckets.append(size)
+        size *= 2
+    if buckets[-1] != max_batch_size:
+        buckets.append(max_batch_size)
+    return buckets
 
 
 def select_bucket(actual_size, buckets):

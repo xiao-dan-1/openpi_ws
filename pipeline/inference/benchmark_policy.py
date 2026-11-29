@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 
-from pipeline.common.metrics import extract_server_infer_ms, summarize_rpc_samples
+from pipeline.common.metrics import make_rpc_sample, summarize_rpc_samples
 from pipeline.common.reporting import emit_report
 from pipeline.inference.policy_rpc import prepare_client, read_server_metadata
 
@@ -163,7 +163,7 @@ def _run_concurrency_level(host, port, observations, concurrency, requests_per_l
             response = client.infer(obs)
             client_rtt_ms = (time.perf_counter() - started) * 1000.0
             _validate_actions(response)
-            samples.append([client_rtt_ms, extract_server_infer_ms(response)])
+            samples.append(make_rpc_sample(client_rtt_ms, response))
         return samples
 
     all_samples = []

@@ -38,6 +38,22 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(summary["network_overhead_ms"]["count"], 2)
         self.assertEqual(summary["network_overhead_ms"]["p50"], 10.0)
         self.assertEqual(summary["network_overhead_ms"]["max"], 20.0)
+        self.assertNotIn("batch_stats", summary)
+
+    def test_summarize_rpc_samples_computes_batch_stats(self):
+        summary = metrics.summarize_rpc_samples([
+            [100.0, 80.0, 2, 2],
+            [110.0, 85.0, 3, 4],
+            [90.0, 70.0, 1, 1],
+        ])
+        self.assertEqual(summary["requests"], 3)
+        self.assertEqual(summary["batch_stats"], {
+            "samples": 3,
+            "avg_batch_size": 2.0,
+            "avg_padded_batch_size": 2.333,
+            "fill_rate": 0.857,
+            "bucket_counts": {"1": 1, "2": 1, "4": 1},
+        })
 
 
 class BenchmarkPolicyTests(unittest.TestCase):

@@ -13,7 +13,7 @@ import time
 from unittest.mock import patch
 
 from pipeline.common.config import WORKSPACE
-from pipeline.common.metrics import extract_server_infer_ms, summarize_rpc_samples
+from pipeline.common.metrics import make_rpc_sample, summarize_rpc_samples
 from pipeline.inference.policy_rpc import prepare_client
 
 
@@ -94,7 +94,7 @@ class _ReconnectingTimedClient:
                 started = time.perf_counter()
                 response = client.infer(obs)
                 client_rtt_ms = (time.perf_counter() - started) * 1000.0
-                self.rpc_samples.append([client_rtt_ms, extract_server_infer_ms(response)])
+                self.rpc_samples.append(make_rpc_sample(client_rtt_ms, response))
                 return response
             except Exception as exc:
                 if not _is_transient_rpc_error(exc):

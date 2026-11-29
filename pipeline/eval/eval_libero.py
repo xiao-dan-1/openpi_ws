@@ -18,7 +18,7 @@ import time
 from unittest.mock import patch
 
 from pipeline.common.config import WORKSPACE
-from pipeline.common.metrics import extract_server_infer_ms, summarize_rpc_samples
+from pipeline.common.metrics import make_rpc_sample, summarize_rpc_samples
 from pipeline.common.reporting import artifact_directory, emit_report
 from pipeline.eval.runtime import add_runtime_arguments, dispatch_simulation
 from pipeline.inference.policy_rpc import read_server_metadata
@@ -592,7 +592,7 @@ def run_evaluation(args, output):
                             infer_started = time.perf_counter()
                             response = inner.infer(obs)
                             client_rtt_ms = (time.perf_counter() - infer_started) * 1000.0
-                            rpc_samples.append([client_rtt_ms, extract_server_infer_ms(response)])
+                            rpc_samples.append(make_rpc_sample(client_rtt_ms, response))
                             return response
 
                         def __getattr__(self, name):

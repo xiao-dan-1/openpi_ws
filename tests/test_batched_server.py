@@ -70,14 +70,16 @@ def _sample_obs(val):
 class BatchedServerTests(unittest.TestCase):
     def test_compiled_buckets_and_select_bucket(self):
         self.assertEqual(batched_server.compiled_buckets(1), [1])
-        self.assertEqual(batched_server.compiled_buckets(3), [1, 3])
-        self.assertEqual(batched_server.compiled_buckets(4), [1, 4])
-        self.assertEqual(batched_server.compiled_buckets(8), [1, 4, 8])
-        self.assertEqual(batched_server.select_bucket(1, [1, 4, 8]), 1)
-        self.assertEqual(batched_server.select_bucket(2, [1, 4, 8]), 4)
-        self.assertEqual(batched_server.select_bucket(5, [1, 4, 8]), 8)
+        self.assertEqual(batched_server.compiled_buckets(2), [1, 2])
+        self.assertEqual(batched_server.compiled_buckets(3), [1, 2, 3])
+        self.assertEqual(batched_server.compiled_buckets(4), [1, 2, 4])
+        self.assertEqual(batched_server.compiled_buckets(8), [1, 2, 4, 8])
+        self.assertEqual(batched_server.select_bucket(1, [1, 2, 4, 8]), 1)
+        self.assertEqual(batched_server.select_bucket(2, [1, 2, 4, 8]), 2)
+        self.assertEqual(batched_server.select_bucket(3, [1, 2, 4, 8]), 4)
+        self.assertEqual(batched_server.select_bucket(5, [1, 2, 4, 8]), 8)
         with self.assertRaises(ValueError):
-            batched_server.select_bucket(9, [1, 4, 8])
+            batched_server.select_bucket(9, [1, 2, 4, 8])
 
     def test_batched_runner_matches_sequential_rng_outputs_and_pads_to_bucket(self):
         seq_policy = _make_fake_policy(seed=42)
@@ -86,16 +88,27 @@ class BatchedServerTests(unittest.TestCase):
         bat_runner = batched_server.BatchedPolicyRunner(bat_policy, max_batch_size=4)
 
         obs_pair = [_sample_obs(1.0), _sample_obs(2.5)]
-        seq_outputs = [seq_runner.infer_batch([obs])[0] for obs in obs_pair]
-        bat_outputs = bat_runner.infer_batch(obs_pair)
+        seq_pair = [seq_runner.infer_batch([obs])[0] for obs in obs_pair]
+        bat_pair = bat_runner.infer_batch(obs_pair)
 
-        self.assertEqual(len(bat_outputs), 2)
-        for seq_out, bat_out in zip(seq_outputs, bat_outputs):
+        self.assertEqual(len(bat_pair), 2)
+        for seq_out, bat_out in zip(seq_pair, bat_pair):
             max_diff = float(np.max(np.abs(seq_out["actions"] - bat_out["actions"])))
             self.assertEqual(max_diff, 0.0)
             self.assertEqual(bat_out["server_timing"]["batch_size"], 2)
-            self.assertEqual(bat_out["server_timing"]["padded_batch_size"], 4)
+            self.assertEqual(bat_out["server_timing"]["padded_batch_size"], 2)
             self.assertIn("infer_ms", bat_out["server_timing"])
+
+        obs_triple = [_sample_obs(0.5), _sample_obs(1.5), _sample_obs(3.0)]
+        seq_triple = [seq_runner.infer_batch([obs])[0] for obs in obs_triple]
+        bat_triple = bat_runner.infer_batch(obs_triple)
+
+        self.assertEqual(len(bat_triple), 3)
+        for seq_out, bat_out in zip(seq_triple, bat_triple):
+            max_diff = float(np.max(np.abs(seq_out["actions"] - bat_out["actions"])))
+            self.assertEqual(max_diff, 0.0)
+            self.assertEqual(bat_out["server_timing"]["batch_size"], 3)
+            self.assertEqual(bat_out["server_timing"]["padded_batch_size"], 4)
 
     def test_live_dynamic_batch_server_coalesces_concurrent_requests(self):
         policy = _make_fake_policy(seed=7)
