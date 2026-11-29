@@ -33,7 +33,10 @@ class EvalEntrypointTests(unittest.TestCase):
     def test_legacy_and_docker_arguments_rejected(self):
         for bad in [["--exp-name", "demo", "--step", "119"], ["--port", "0"], ["--trials", "0"], ["--task-id", "-1"],
                     ["--task-id", "10"], ["--workers", "0"], ["--shard-trials", "0"], ["--resume"],
-                    ["--docker"], ["--image", "libero:latest"]]:
+                    ["--docker"], ["--image", "libero:latest"],
+                    ["--suite", "libero_spatial", "--suites", "libero_10"],
+                    ["--suites", "libero_10", "--task-id", "0"],
+                    ["--suites", "libero_10", "libero_10"]]:
             with self.subTest(bad=bad), \
                  mock.patch.object(sys, "argv", ["eval_libero", *bad]), \
                  mock.patch.object(eval_libero, "dispatch_simulation") as dispatch, \
@@ -158,7 +161,7 @@ class EvalEntrypointTests(unittest.TestCase):
             self.assertEqual(report["episodes_succeeded"], 7)
             self.assertTrue(report["no_videos"])
 
-    def _fake_worker_popen(self, seen_envs, seen_cmds, *, fail_shard_id=None):
+    def _fake_worker_popen(self, seen_envs, seen_cmds, *, fail_shard_id=None, seen_tasks=None):
         def factory(cmd, **kwargs):
             seen_envs.append(kwargs["env"])
             seen_cmds.append(cmd)
@@ -172,6 +175,8 @@ class EvalEntrypointTests(unittest.TestCase):
                         if not raw:
                             continue
                         task = json.loads(raw)
+                        if seen_tasks is not None:
+                            seen_tasks.append((task["suite"], task["task_id"]))
                         shard_id = task["shard_id"]
                         tid = task["task_id"]
                         indices = task["trial_indices"]
@@ -487,6 +492,84 @@ class EvalEntrypointTests(unittest.TestCase):
             self.assertEqual(report["rpc_timing"]["server_infer_ms"]["p50"], 12.5)
             self.assertEqual(report["rpc_timing"]["client_rtt_ms"]["count"], 3)
             self.assertEqual(report["rpc_timing"]["network_overhead_ms"]["count"], 3)
+
+    def test_multi_suite_shared_pool_lpt_and_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "multi_suite"
+            seen_envs = []
+            seen_cmds = []
+            seen_tasks = []
+            argv = [
+                "eval_libero", "--host", "127.0.0.1", "--port", "8000",
+                "--suites", "libero_spatial", "libero_object", "libero_goal", "libero_10",
+                "--trials", "1", "--workers", "4", "--no-videos", "--output-dir", str(output),
+            ]
+            console = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stdout(console), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 mock.patch.object(
+                     eval_libero.subprocess,
+                     "Popen",
+                     side_effect=self._fake_worker_popen(seen_envs, seen_cmds, seen_tasks=seen_tasks),
+                 ):
+                eval_libero.main()
+
+            root = json.loads(console.getvalue())
+            self.assertEqual(root["status"], "PASS")
+            self.assertEqual(root["schedule"], "lpt")
+            self.assertEqual(root["workers"], 4)
+            self.assertEqual(len(seen_cmds), 4)
+            self.assertEqual(len(seen_tasks), 40)
+            self.assertTrue(all(suite == "libero_10" for suite, _ in seen_tasks[:4]))
+            self.assertEqual(root["episodes_completed"], 40)
+            self.assertEqual(root["episodes_succeeded"], 20)
+            self.assertEqual(root["shards_summary"], {
+                "total": 40,
+                "resumed": 0,
+                "executed": 40,
+                "failed": 0,
+                "shard_trials": 1,
+            })
+            self.assertEqual(json.loads((output / "result.json").read_text()), root)
+            for suite in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
+                suite_report = json.loads((output / suite / "result.json").read_text())
+                self.assertEqual(suite_report["status"], "PASS")
+                self.assertEqual(suite_report["suite"], suite)
+                self.assertEqual(suite_report["episodes_completed"], 10)
+                self.assertEqual(suite_report["shared_pool_elapsed_seconds"], root["elapsed_seconds"])
+
+            # Delete 2 shards across 2 suites and resume: only 2 shards should run, LPT order preserved.
+            (output / "libero_spatial/shards/task_09_trials_00_00.json").unlink()
+            (output / "libero_10/shards/task_09_trials_00_00.json").unlink()
+            seen_cmds.clear()
+            seen_tasks.clear()
+            console = io.StringIO()
+            with mock.patch.object(sys, "argv", [*argv, "--resume"]), \
+                 contextlib.redirect_stdout(console), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 mock.patch.object(
+                     eval_libero.subprocess,
+                     "Popen",
+                     side_effect=self._fake_worker_popen(seen_envs, seen_cmds, seen_tasks=seen_tasks),
+                 ):
+                eval_libero.main()
+
+            resumed = json.loads(console.getvalue())
+            self.assertEqual(resumed["status"], "PASS")
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_tasks[0], ("libero_10", 9))
+            self.assertEqual(set(seen_tasks), {("libero_10", 9), ("libero_spatial", 9)})
+            self.assertEqual(resumed["shards_summary"], {
+                "total": 40,
+                "resumed": 38,
+                "executed": 2,
+                "failed": 0,
+                "shard_trials": 1,
+            })
+            self.assertEqual(resumed["episodes_completed"], 40)
 
 
 if __name__ == "__main__":

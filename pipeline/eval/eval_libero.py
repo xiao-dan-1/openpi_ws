@@ -32,6 +32,13 @@ SUITE_TASK_COUNTS = {
     "libero_10": 10,
 }
 
+SUITE_LPT_WEIGHTS = {
+    "libero_10": 520,
+    "libero_goal": 300,
+    "libero_object": 280,
+    "libero_spatial": 220,
+}
+
 
 class EvaluationLog(logging.Handler):
     def __init__(self):
@@ -121,7 +128,11 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="Policy server host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Policy server port (default: 8000)")
     parser.add_argument("--suite", choices=["libero_spatial", "libero_object", "libero_goal", "libero_10"],
-                        default="libero_spatial")
+                        default=None, help="Single LIBERO suite to evaluate (default: libero_spatial)")
+    parser.add_argument("--suites", nargs="+", choices=["libero_spatial", "libero_object", "libero_goal", "libero_10"],
+                        default=None, help="Multiple LIBERO suites to run in one shared worker pool")
+    parser.add_argument("--schedule", choices=["lpt", "fifo"], default=None,
+                        help="Shard dispatch schedule (default: fifo for --suite, lpt for --suites)")
     parser.add_argument("--trials", type=int, default=50,
                         help="Rollouts per task using the first N official initial states (default: %(default)s)")
     parser.add_argument("--task-id", type=int, default=None,
@@ -141,6 +152,16 @@ def main():
     parser.add_argument("--output-dir", type=Path,
                         help="Optionally keep evaluation videos and report; otherwise use temporary files")
     args = parser.parse_args()
+    if args.suite is not None and args.suites is not None:
+        parser.error("--suite and --suites cannot be used together")
+    if args.suites is not None:
+        if args.task_id is not None:
+            parser.error("--task-id cannot be used with --suites")
+        if len(set(args.suites)) != len(args.suites):
+            parser.error("--suites cannot contain duplicate suite names")
+    else:
+        if args.suite is None:
+            args.suite = "libero_spatial"
     if not 1 <= args.trials <= 50 or not 1 <= args.port <= 65535 or (args.task_id is not None and args.task_id < 0):
         parser.error("trials must be 1..50; port 1..65535; task-id >= 0")
     if args.task_id is not None and args.task_id >= SUITE_TASK_COUNTS[args.suite]:
@@ -155,7 +176,9 @@ def main():
         parser.error("--resume requires --output-dir")
     dispatch_simulation(parser, args, module="pipeline.eval.eval_libero", workspace=WORKSPACE)
     with artifact_directory(args.output_dir, exist_ok=args.resume) as output:
-        if args.workers > 1 or args.resume:
+        if args.suites is not None:
+            run_multi_suite_evaluation(args, output)
+        elif args.workers > 1 or args.resume:
             run_pooled_evaluation(args, output)
         else:
             run_evaluation(args, output)
@@ -205,7 +228,7 @@ def _resolve_shard_trials(task_id, num_tasks, trials, workers, shard_trials):
     return max(1, min(10, (num_tasks * trials + workers * 2 - 1) // (workers * 2)))
 
 
-def build_shards(suite, task_id, trials, workers, shard_trials=None):
+def build_shards(suite, task_id, trials, workers, shard_trials=None, schedule="fifo"):
     """Build deterministic (task_id, trial_indices) work shards."""
     task_ids = [task_id] if task_id is not None else list(range(SUITE_TASK_COUNTS[suite]))
     step = _resolve_shard_trials(task_id, len(task_ids), trials, workers, shard_trials)
@@ -216,10 +239,46 @@ def build_shards(suite, task_id, trials, workers, shard_trials=None):
             shard_id = f"task_{tid:02d}_trials_{indices[0]:02d}_{indices[-1]:02d}"
             shards.append({
                 "shard_id": shard_id,
+                "global_shard_id": shard_id,
                 "suite": suite,
                 "task_id": tid,
                 "trial_indices": indices,
             })
+    if schedule == "lpt":
+        shards.sort(key=lambda item: (-len(item["trial_indices"]), item["task_id"], item["trial_indices"][0]))
+    return shards, step
+
+
+def build_multi_suite_shards(suites, trials, workers, shard_trials=None, schedule="lpt"):
+    """Build cross-suite work shards with optional longest-processing-time-first (LPT) ordering."""
+    total_tasks = sum(SUITE_TASK_COUNTS[suite] for suite in suites)
+    step = _resolve_shard_trials(None, total_tasks, trials, workers, shard_trials)
+    shards = []
+    for suite_idx, suite in enumerate(suites):
+        for tid in range(SUITE_TASK_COUNTS[suite]):
+            for start in range(0, trials, step):
+                indices = list(range(start, min(start + step, trials)))
+                shard_id = f"task_{tid:02d}_trials_{indices[0]:02d}_{indices[-1]:02d}"
+                shards.append({
+                    "shard_id": shard_id,
+                    "global_shard_id": f"{suite}/{shard_id}",
+                    "suite": suite,
+                    "_suite_idx": suite_idx,
+                    "task_id": tid,
+                    "trial_indices": indices,
+                })
+    if schedule == "lpt":
+        shards.sort(
+            key=lambda item: (
+                -SUITE_LPT_WEIGHTS.get(item["suite"], 0),
+                -len(item["trial_indices"]),
+                item["_suite_idx"],
+                item["task_id"],
+                item["trial_indices"][0],
+            )
+        )
+    for item in shards:
+        item.pop("_suite_idx", None)
     return shards, step
 
 
@@ -238,87 +297,15 @@ def _is_valid_resumed_shard(data, shard, suite, seed):
     )
 
 
-def run_pooled_evaluation(args, output):
-    logging.basicConfig(level=logging.INFO, force=True)
-    metadata = read_server_metadata(args.host, args.port)
-    started = time.monotonic()
+def _atomic_write_json(path, payload):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(target))
 
-    shards_dir = output / "shards"
-    workers_dir = output / "workers"
-    shards_dir.mkdir(parents=True, exist_ok=True)
-    workers_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest_path = output / "shards_manifest.json"
-    requested_shard_trials = args.shard_trials
-    if args.resume and manifest_path.is_file():
-        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for key, value in (
-            ("suite", args.suite),
-            ("task_id", args.task_id),
-            ("trials_per_task", args.trials),
-            ("seed", args.seed),
-        ):
-            if existing_manifest.get(key) != value:
-                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
-        recorded_pipeline = existing_manifest.get("pipeline_identity")
-        current_pipeline = metadata.get("pipeline")
-        if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
-            raise ValueError("Resume server metadata differs from original evaluation")
-        recorded_shard_trials = existing_manifest.get("shard_trials")
-        if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
-            requested_shard_trials = recorded_shard_trials
-        elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
-            raise ValueError(
-                f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
-            )
-
-    shards, effective_shard_trials = build_shards(
-        args.suite, args.task_id, args.trials, args.workers, requested_shard_trials
-    )
-    if not manifest_path.is_file():
-        manifest_payload = {
-            "suite": args.suite,
-            "task_id": args.task_id,
-            "trials_per_task": args.trials,
-            "seed": args.seed,
-            "shard_trials": effective_shard_trials,
-            "pipeline_identity": metadata.get("pipeline"),
-        }
-        manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
-
-    shard_reports = {}
-    resumed_ids = []
-    pending_shards = []
-    for shard in shards:
-        shard_path = shards_dir / f"{shard['shard_id']}.json"
-        if args.resume and shard_path.is_file():
-            try:
-                existing = json.loads(shard_path.read_text(encoding="utf-8"))
-            except ValueError:
-                existing = None
-            if _is_valid_resumed_shard(existing, shard, args.suite, args.seed):
-                shard_reports[shard["shard_id"]] = existing
-                resumed_ids.append(shard["shard_id"])
-                continue
-        pending_shards.append(shard)
-
-    effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
-    report = {
-        "status": "FAIL",
-        "host": args.host,
-        "port": args.port,
-        "server_metadata": metadata,
-        "suite": args.suite,
-        "task_id": args.task_id,
-        "trials_per_task": args.trials,
-        "seed": args.seed,
-        "render_backend": args.render_backend,
-        "workers": effective_workers if effective_workers > 0 else args.workers,
-        "no_videos": args.no_videos,
-        "resume": args.resume,
-        "output_dir": str(output) if args.output_dir is not None else None,
-    }
-
+def _build_worker_env(render_backend):
     child_env = os.environ.copy()
     child_env["OMP_NUM_THREADS"] = "1"
     child_env["LP_NUM_THREADS"] = "1"
@@ -326,14 +313,50 @@ def run_pooled_evaluation(args, output):
     child_env["MKL_NUM_THREADS"] = "1"
     child_env["NUMEXPR_NUM_THREADS"] = "1"
     child_env["TORCH_NUM_THREADS"] = "1"
-    if args.render_backend == "osmesa":
+    if render_backend == "osmesa":
         child_env["CUDA_VISIBLE_DEVICES"] = ""
+    return child_env
 
+
+def _load_resumed_and_pending_shards(shards, shard_path_fn, seed, resume):
+    shard_reports = {}
+    resumed_keys = []
+    pending_shards = []
+    for shard in shards:
+        key = shard["global_shard_id"]
+        shard_path = shard_path_fn(shard)
+        if resume and shard_path.is_file():
+            try:
+                existing = json.loads(shard_path.read_text(encoding="utf-8"))
+            except ValueError:
+                existing = None
+            if _is_valid_resumed_shard(existing, shard, shard["suite"], seed):
+                shard_reports[key] = existing
+                resumed_keys.append(key)
+                continue
+        pending_shards.append(shard)
+    return shard_reports, resumed_keys, pending_shards
+
+
+def _execute_shard_pool(
+    args,
+    workers_dir,
+    pending_shards,
+    shard_reports,
+    executed_keys,
+    shard_path_fn,
+    video_dir_fn,
+    videos_out_dir_fn,
+    shard_spans=None,
+):
+    effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
+    if effective_workers <= 0:
+        return []
+    child_env = _build_worker_env(args.render_backend)
     active_lock = threading.Lock()
     active_procs = {}
     results_lock = threading.Lock()
     stop_event = threading.Event()
-    executed_ids = []
     worker_errors = []
 
     work_queue = queue.Queue()
@@ -368,8 +391,10 @@ def run_pooled_evaluation(args, output):
                 except queue.Empty:
                     break
                 shard_id = shard["shard_id"]
-                shard_path = shards_dir / f"{shard_id}.json"
-                video_dir = shards_dir / f"{shard_id}_videos"
+                global_id = shard["global_shard_id"]
+                shard_path = shard_path_fn(shard)
+                video_dir = video_dir_fn(shard)
+                shard_path.parent.mkdir(parents=True, exist_ok=True)
                 task_payload = {
                     "shard_id": shard_id,
                     "suite": shard["suite"],
@@ -380,16 +405,18 @@ def run_pooled_evaluation(args, output):
                     "video_dir": str(video_dir),
                     "shard_result_path": str(shard_path),
                 }
+                dispatched_at = time.monotonic()
                 proc.stdin.write(json.dumps(task_payload) + "\n")
                 proc.stdin.flush()
                 shard_timeout_s = getattr(args, "shard_timeout_s", 1800.0)
                 timed_out, ack_line = _readline_with_timeout(proc.stdout, shard_timeout_s)
+                finished_at = time.monotonic()
                 if timed_out:
                     _terminate_processes([proc])
                     tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:] if log_path.is_file() else ""
                     with results_lock:
                         worker_errors.append(
-                            f"Worker {worker_index} timed out after {shard_timeout_s}s on {shard_id}: {tail}"
+                            f"Worker {worker_index} timed out after {shard_timeout_s}s on {global_id}: {tail}"
                         )
                     stop_event.set()
                     break
@@ -398,7 +425,7 @@ def run_pooled_evaluation(args, output):
                     tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:] if log_path.is_file() else ""
                     with results_lock:
                         worker_errors.append(
-                            f"Worker {worker_index} exited unexpectedly (code={returncode}) on {shard_id}: {tail}"
+                            f"Worker {worker_index} exited unexpectedly (code={returncode}) on {global_id}: {tail}"
                         )
                     stop_event.set()
                     break
@@ -409,6 +436,7 @@ def run_pooled_evaluation(args, output):
                     shard_data = {
                         "status": ack.get("status", "FAIL"),
                         "shard_id": shard_id,
+                        "suite": shard["suite"],
                         "task_id": shard["task_id"],
                         "trial_indices": shard["trial_indices"],
                         "episodes_completed": ack.get("episodes_completed", 0),
@@ -418,23 +446,25 @@ def run_pooled_evaluation(args, output):
                         "error": ack.get("error") or "Missing shard result JSON",
                     }
                 with results_lock:
-                    shard_reports[shard_id] = shard_data
-                    executed_ids.append(shard_id)
+                    shard_reports[global_id] = shard_data
+                    executed_keys.append(global_id)
+                    if shard_spans is not None:
+                        shard_spans[global_id] = (dispatched_at, finished_at)
                 if args.output_dir is not None and not args.no_videos and video_dir.is_dir():
-                    dst_videos = output / "videos"
+                    dst_videos = videos_out_dir_fn(shard)
                     dst_videos.mkdir(parents=True, exist_ok=True)
                     for mp4 in video_dir.glob("*.mp4"):
                         shutil.move(str(mp4), str(dst_videos / f"{shard_id}_{mp4.name}"))
                     shutil.rmtree(str(video_dir), ignore_errors=True)
                 logging.info(
                     "Shard %s (%d/%d pending) finished: status=%s, eps=%s, elapsed=%.1fs",
-                    shard_id, len(executed_ids), len(pending_shards),
+                    global_id, len(executed_keys), len(pending_shards),
                     shard_data.get("status"), shard_data.get("episodes_completed"),
                     shard_data.get("elapsed_seconds", 0.0),
                 )
                 if shard_data.get("status") != "PASS":
                     with results_lock:
-                        worker_errors.append(f"Shard {shard_id} failed: {shard_data.get('error')}")
+                        worker_errors.append(f"Shard {global_id} failed: {shard_data.get('error')}")
                     stop_event.set()
                     break
         finally:
@@ -452,64 +482,171 @@ def run_pooled_evaluation(args, output):
                 active_procs.pop(id(proc), None)
 
     try:
-        if effective_workers > 0:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
-                futures = [executor.submit(run_worker, idx) for idx in range(effective_workers)]
-                for future in futures:
-                    future.result()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            futures = [executor.submit(run_worker, idx) for idx in range(effective_workers)]
+            for future in futures:
+                future.result()
+    except BaseException:
+        with active_lock:
+            remaining = list(active_procs.values())
+        if remaining:
+            _terminate_processes(remaining)
+        raise
+    return worker_errors
 
-        task_buckets = {}
-        all_rpc_samples = []
-        failed_shards = []
-        stage_totals = {}
-        for shard in shards:
-            shard_id = shard["shard_id"]
-            data = shard_reports.get(shard_id)
-            tid = shard["task_id"]
-            bucket = task_buckets.setdefault(tid, {
-                "task_id": tid,
-                "episodes_completed": 0,
-                "episodes_succeeded": 0,
-                "elapsed_seconds": 0.0,
-                "rpc_samples": [],
-                "status": "PASS",
-                "errors": [],
-            })
-            if data is None or data.get("status") != "PASS":
-                bucket["status"] = "FAIL"
-                failed_shards.append(shard_id)
-                if data and data.get("error"):
-                    bucket["errors"].append(data["error"])
-            if data is not None:
-                bucket["episodes_completed"] += int(data.get("episodes_completed") or 0)
-                bucket["episodes_succeeded"] += int(data.get("episodes_succeeded") or 0)
-                bucket["elapsed_seconds"] = round(bucket["elapsed_seconds"] + float(data.get("elapsed_seconds") or 0.0), 3)
-                samples = data.get("rpc_samples") or []
-                bucket["rpc_samples"].extend(samples)
-                all_rpc_samples.extend(samples)
-                shard_stages = data.get("stage_timing")
-                if isinstance(shard_stages, dict):
-                    for stage_key, stage_val in shard_stages.items():
-                        if isinstance(stage_val, (int, float)) and not isinstance(stage_val, bool):
-                            stage_totals[stage_key] = round(stage_totals.get(stage_key, 0.0) + float(stage_val), 3)
 
-        task_results = []
-        for tid in sorted(task_buckets):
-            bucket = task_buckets[tid]
-            completed = bucket["episodes_completed"]
-            succeeded = bucket["episodes_succeeded"]
-            entry = {
-                "task_id": tid,
-                "status": bucket["status"],
-                "episodes_completed": completed,
-                "episodes_succeeded": succeeded,
-                "task_success_rate": (succeeded / completed) if completed > 0 else None,
-                "elapsed_seconds": bucket["elapsed_seconds"],
-                "rpc_timing": summarize_rpc_samples(bucket["rpc_samples"]),
-            }
-            if bucket["errors"]:
-                entry["error"] = "; ".join(bucket["errors"])
-            task_results.append(entry)
+def _aggregate_shards(shards, shard_reports, resumed_count, executed_count, effective_shard_trials):
+    task_buckets = {}
+    all_rpc_samples = []
+    failed_shards = []
+    stage_totals = {}
+    for shard in shards:
+        key = shard["global_shard_id"]
+        data = shard_reports.get(key)
+        tid = shard["task_id"]
+        bucket = task_buckets.setdefault(tid, {
+            "task_id": tid,
+            "episodes_completed": 0,
+            "episodes_succeeded": 0,
+            "elapsed_seconds": 0.0,
+            "rpc_samples": [],
+            "status": "PASS",
+            "errors": [],
+        })
+        if data is None or data.get("status") != "PASS":
+            bucket["status"] = "FAIL"
+            failed_shards.append(key)
+            if data and data.get("error"):
+                bucket["errors"].append(data["error"])
+        if data is not None:
+            bucket["episodes_completed"] += int(data.get("episodes_completed") or 0)
+            bucket["episodes_succeeded"] += int(data.get("episodes_succeeded") or 0)
+            bucket["elapsed_seconds"] = round(bucket["elapsed_seconds"] + float(data.get("elapsed_seconds") or 0.0), 3)
+            samples = data.get("rpc_samples") or []
+            bucket["rpc_samples"].extend(samples)
+            all_rpc_samples.extend(samples)
+            shard_stages = data.get("stage_timing")
+            if isinstance(shard_stages, dict):
+                for stage_key, stage_val in shard_stages.items():
+                    if isinstance(stage_val, (int, float)) and not isinstance(stage_val, bool):
+                        stage_totals[stage_key] = round(stage_totals.get(stage_key, 0.0) + float(stage_val), 3)
+
+    task_results = []
+    for tid in sorted(task_buckets):
+        bucket = task_buckets[tid]
+        completed = bucket["episodes_completed"]
+        succeeded = bucket["episodes_succeeded"]
+        entry = {
+            "task_id": tid,
+            "status": bucket["status"],
+            "episodes_completed": completed,
+            "episodes_succeeded": succeeded,
+            "task_success_rate": (succeeded / completed) if completed > 0 else None,
+            "elapsed_seconds": bucket["elapsed_seconds"],
+            "rpc_timing": summarize_rpc_samples(bucket["rpc_samples"]),
+        }
+        if bucket["errors"]:
+            entry["error"] = "; ".join(bucket["errors"])
+        task_results.append(entry)
+
+    shards_summary = {
+        "total": len(shards),
+        "resumed": resumed_count,
+        "executed": executed_count,
+        "failed": len(failed_shards),
+        "shard_trials": effective_shard_trials,
+    }
+    return task_results, all_rpc_samples, failed_shards, stage_totals, shards_summary
+
+
+def run_pooled_evaluation(args, output):
+    logging.basicConfig(level=logging.INFO, force=True)
+    metadata = read_server_metadata(args.host, args.port)
+    started = time.monotonic()
+
+    shards_dir = output / "shards"
+    workers_dir = output / "workers"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    workers_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_path = output / "shards_manifest.json"
+    requested_shard_trials = args.shard_trials
+    effective_schedule = args.schedule or "fifo"
+    if args.resume and manifest_path.is_file():
+        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for key, value in (
+            ("suite", args.suite),
+            ("task_id", args.task_id),
+            ("trials_per_task", args.trials),
+            ("seed", args.seed),
+        ):
+            if existing_manifest.get(key) != value:
+                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
+        recorded_pipeline = existing_manifest.get("pipeline_identity")
+        current_pipeline = metadata.get("pipeline")
+        if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
+            raise ValueError("Resume server metadata differs from original evaluation")
+        recorded_shard_trials = existing_manifest.get("shard_trials")
+        if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
+            requested_shard_trials = recorded_shard_trials
+        elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
+            raise ValueError(
+                f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
+            )
+
+    shards, effective_shard_trials = build_shards(
+        args.suite, args.task_id, args.trials, args.workers, requested_shard_trials, schedule=effective_schedule
+    )
+    if not manifest_path.is_file():
+        manifest_payload = {
+            "suite": args.suite,
+            "task_id": args.task_id,
+            "trials_per_task": args.trials,
+            "seed": args.seed,
+            "shard_trials": effective_shard_trials,
+            "pipeline_identity": metadata.get("pipeline"),
+        }
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+
+    shard_path_fn = lambda s: shards_dir / f"{s['shard_id']}.json"
+    video_dir_fn = lambda s: shards_dir / f"{s['shard_id']}_videos"
+    videos_out_dir_fn = lambda _s: output / "videos"
+
+    shard_reports, resumed_ids, pending_shards = _load_resumed_and_pending_shards(
+        shards, shard_path_fn, args.seed, args.resume
+    )
+    effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
+    report = {
+        "status": "FAIL",
+        "host": args.host,
+        "port": args.port,
+        "server_metadata": metadata,
+        "suite": args.suite,
+        "task_id": args.task_id,
+        "trials_per_task": args.trials,
+        "seed": args.seed,
+        "render_backend": args.render_backend,
+        "workers": effective_workers if effective_workers > 0 else args.workers,
+        "no_videos": args.no_videos,
+        "resume": args.resume,
+        "output_dir": str(output) if args.output_dir is not None else None,
+    }
+
+    executed_ids = []
+    try:
+        worker_errors = _execute_shard_pool(
+            args,
+            workers_dir,
+            pending_shards,
+            shard_reports,
+            executed_ids,
+            shard_path_fn,
+            video_dir_fn,
+            videos_out_dir_fn,
+        )
+        task_results, all_rpc_samples, failed_shards, stage_totals, shards_summary = _aggregate_shards(
+            shards, shard_reports, len(resumed_ids), len(executed_ids), effective_shard_trials
+        )
 
         raw_elapsed = time.monotonic() - started
         elapsed = round(raw_elapsed, 3)
@@ -518,13 +655,7 @@ def run_pooled_evaluation(args, output):
         report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
         if stage_totals:
             report["stage_timing"] = stage_totals
-        report["shards_summary"] = {
-            "total": len(shards),
-            "resumed": len(resumed_ids),
-            "executed": len(executed_ids),
-            "failed": len(failed_shards),
-            "shard_trials": effective_shard_trials,
-        }
+        report["shards_summary"] = shards_summary
 
         if worker_errors or failed_shards:
             detail = worker_errors[0] if worker_errors else f"Failed shards: {failed_shards}"
@@ -545,14 +676,226 @@ def run_pooled_evaluation(args, output):
             scope="Pooled shard evaluation completed; PASS describes execution, not policy quality",
         )
     except BaseException as error:
-        with active_lock:
-            remaining = list(active_procs.values())
-        if remaining:
-            _terminate_processes(remaining)
         report["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
         emit_report(report, output / "result.json" if args.output_dir is not None else None)
+
+
+def run_multi_suite_evaluation(args, output):
+    logging.basicConfig(level=logging.INFO, force=True)
+    metadata = read_server_metadata(args.host, args.port)
+    started = time.monotonic()
+
+    suites = list(args.suites)
+    effective_schedule = args.schedule or "lpt"
+    workers_dir = output / "workers"
+    workers_dir.mkdir(parents=True, exist_ok=True)
+    for suite in suites:
+        (output / suite / "shards").mkdir(parents=True, exist_ok=True)
+
+    manifest_path = output / "shards_manifest.json"
+    requested_shard_trials = args.shard_trials
+    if args.resume and manifest_path.is_file():
+        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for key, value in (
+            ("suites", suites),
+            ("trials_per_task", args.trials),
+            ("seed", args.seed),
+            ("schedule", effective_schedule),
+        ):
+            if existing_manifest.get(key) != value:
+                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
+        recorded_pipeline = existing_manifest.get("pipeline_identity")
+        current_pipeline = metadata.get("pipeline")
+        if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
+            raise ValueError("Resume server metadata differs from original evaluation")
+        recorded_shard_trials = existing_manifest.get("shard_trials")
+        if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
+            requested_shard_trials = recorded_shard_trials
+        elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
+            raise ValueError(
+                f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
+            )
+
+    shards, effective_shard_trials = build_multi_suite_shards(
+        suites, args.trials, args.workers, requested_shard_trials, schedule=effective_schedule
+    )
+    if not manifest_path.is_file():
+        manifest_payload = {
+            "suites": suites,
+            "trials_per_task": args.trials,
+            "seed": args.seed,
+            "schedule": effective_schedule,
+            "shard_trials": effective_shard_trials,
+            "pipeline_identity": metadata.get("pipeline"),
+        }
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+
+    shard_path_fn = lambda s: output / s["suite"] / "shards" / f"{s['shard_id']}.json"
+    video_dir_fn = lambda s: output / s["suite"] / "shards" / f"{s['shard_id']}_videos"
+    videos_out_dir_fn = lambda s: output / s["suite"] / "videos"
+
+    shard_reports, resumed_keys, pending_shards = _load_resumed_and_pending_shards(
+        shards, shard_path_fn, args.seed, args.resume
+    )
+    resumed_set = set(resumed_keys)
+    effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
+
+    root_report = {
+        "status": "FAIL",
+        "host": args.host,
+        "port": args.port,
+        "server_metadata": metadata,
+        "suites": suites,
+        "schedule": effective_schedule,
+        "trials_per_task": args.trials,
+        "seed": args.seed,
+        "render_backend": args.render_backend,
+        "workers": effective_workers if effective_workers > 0 else args.workers,
+        "no_videos": args.no_videos,
+        "resume": args.resume,
+        "output_dir": str(output) if args.output_dir is not None else None,
+    }
+
+    executed_keys = []
+    shard_spans = {}
+    suite_reports_to_save = {}
+    try:
+        worker_errors = _execute_shard_pool(
+            args,
+            workers_dir,
+            pending_shards,
+            shard_reports,
+            executed_keys,
+            shard_path_fn,
+            video_dir_fn,
+            videos_out_dir_fn,
+            shard_spans=shard_spans,
+        )
+        executed_set = set(executed_keys)
+        raw_elapsed = time.monotonic() - started
+        pool_elapsed = round(raw_elapsed, 3)
+
+        all_rpc_samples = []
+        all_failed_shards = []
+        total_stage_totals = {}
+        suite_results = {}
+        total_episodes = 0
+        total_succeeded = 0
+
+        for suite in suites:
+            suite_shards = [item for item in shards if item["suite"] == suite]
+            suite_resumed = sum(1 for item in suite_shards if item["global_shard_id"] in resumed_set)
+            suite_executed = sum(1 for item in suite_shards if item["global_shard_id"] in executed_set)
+            (
+                task_results,
+                suite_rpc_samples,
+                suite_failed,
+                suite_stages,
+                suite_shards_summary,
+            ) = _aggregate_shards(
+                suite_shards, shard_reports, suite_resumed, suite_executed, effective_shard_trials
+            )
+            spans = [shard_spans[item["global_shard_id"]] for item in suite_shards if item["global_shard_id"] in shard_spans]
+            suite_span_raw = (max(end for _, end in spans) - min(start for start, _ in spans)) if spans else 0.0
+            suite_elapsed = round(suite_span_raw, 3)
+            suite_completed = sum(item["episodes_completed"] for item in task_results)
+            suite_succeeded = sum(item["episodes_succeeded"] for item in task_results)
+            suite_expected = SUITE_TASK_COUNTS[suite] * args.trials
+            suite_ok = not suite_failed and suite_completed == suite_expected
+            suite_rpc_timing = summarize_rpc_samples(suite_rpc_samples)
+            suite_epm = round(suite_completed / (suite_span_raw / 60.0), 3) if suite_span_raw > 0 else None
+
+            suite_report = {
+                "status": "PASS" if suite_ok else "FAIL",
+                "host": args.host,
+                "port": args.port,
+                "server_metadata": metadata,
+                "suite": suite,
+                "task_id": None,
+                "trials_per_task": args.trials,
+                "seed": args.seed,
+                "render_backend": args.render_backend,
+                "workers": root_report["workers"],
+                "no_videos": args.no_videos,
+                "resume": args.resume,
+                "schedule": effective_schedule,
+                "output_dir": str(output / suite) if args.output_dir is not None else None,
+                "tasks": task_results,
+                "elapsed_seconds": suite_elapsed,
+                "shared_pool_elapsed_seconds": pool_elapsed,
+                "rpc_timing": suite_rpc_timing,
+                "shards_summary": suite_shards_summary,
+                "episodes_completed": suite_completed,
+                "episodes_succeeded": suite_succeeded,
+                "task_success_rate": (suite_succeeded / suite_completed) if suite_completed > 0 else None,
+                "episodes_per_min": suite_epm,
+            }
+            if suite_stages:
+                suite_report["stage_timing"] = suite_stages
+                for stage_key, stage_val in suite_stages.items():
+                    total_stage_totals[stage_key] = round(total_stage_totals.get(stage_key, 0.0) + float(stage_val), 3)
+            suite_reports_to_save[suite] = suite_report
+
+            all_rpc_samples.extend(suite_rpc_samples)
+            all_failed_shards.extend(suite_failed)
+            total_episodes += suite_completed
+            total_succeeded += suite_succeeded
+
+            suite_summary_entry = {
+                "status": suite_report["status"],
+                "episodes_completed": suite_completed,
+                "episodes_succeeded": suite_succeeded,
+                "task_success_rate": suite_report["task_success_rate"],
+                "elapsed_seconds": suite_elapsed,
+                "episodes_per_min": suite_epm,
+                "rpc_timing": suite_rpc_timing,
+            }
+            if suite_stages:
+                suite_summary_entry["stage_timing"] = suite_stages
+            suite_results[suite] = suite_summary_entry
+
+        root_report["suite_results"] = suite_results
+        root_report["elapsed_seconds"] = pool_elapsed
+        root_report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
+        if total_stage_totals:
+            root_report["stage_timing"] = total_stage_totals
+        root_report["shards_summary"] = {
+            "total": len(shards),
+            "resumed": len(resumed_keys),
+            "executed": len(executed_keys),
+            "failed": len(all_failed_shards),
+            "shard_trials": effective_shard_trials,
+        }
+
+        if worker_errors or all_failed_shards:
+            detail = worker_errors[0] if worker_errors else f"Failed shards: {all_failed_shards}"
+            raise RuntimeError(f"Multi-suite pooled LIBERO evaluation failed: {detail}")
+
+        expected_total = sum(SUITE_TASK_COUNTS[suite] for suite in suites) * args.trials
+        if total_episodes != expected_total:
+            raise RuntimeError(f"Expected {expected_total} completed episodes, got {total_episodes}")
+        episodes_per_min = round(total_episodes / (raw_elapsed / 60.0), 3) if raw_elapsed > 0 else None
+        root_report.update(
+            status="PASS",
+            episodes_completed=total_episodes,
+            episodes_succeeded=total_succeeded,
+            task_success_rate=total_succeeded / total_episodes,
+            episodes_per_min=episodes_per_min,
+            scope="Multi-suite pooled shard evaluation completed; PASS describes execution, not policy quality",
+        )
+    except BaseException as error:
+        root_report["error"] = f"{type(error).__name__}: {error}"
+        for suite_report in suite_reports_to_save.values():
+            if suite_report.get("status") != "PASS":
+                suite_report["error"] = root_report["error"]
+        raise
+    finally:
+        if args.output_dir is not None:
+            for suite, suite_report in suite_reports_to_save.items():
+                _atomic_write_json(output / suite / "result.json", suite_report)
+        emit_report(root_report, output / "result.json" if args.output_dir is not None else None)
 
 
 def run_evaluation(args, output):
