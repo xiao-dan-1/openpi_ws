@@ -144,7 +144,7 @@ class EvalEntrypointTests(unittest.TestCase):
 
     def test_legacy_exp_name_and_step_rejected(self):
         for bad in [["--exp-name", "demo", "--step", "119"], ["--port", "0"], ["--trials", "0"], ["--task-id", "-1"],
-                    ["--workers", "0"], ["--workers", "2", "--task-id", "0"]]:
+                    ["--task-id", "10"], ["--workers", "0"], ["--shard-trials", "0"], ["--resume"]]:
             with self.subTest(bad=bad), \
                  mock.patch.object(sys, "argv", ["eval_libero", *bad]), \
                  mock.patch.object(eval_libero, "dispatch_simulation") as dispatch, \
@@ -270,33 +270,101 @@ class EvalEntrypointTests(unittest.TestCase):
             self.assertEqual(report["episodes_succeeded"], 7)
             self.assertTrue(report["no_videos"])
 
+    def _fake_worker_popen(self, seen_envs, seen_cmds, *, fail_shard_id=None):
+        def factory(cmd, **kwargs):
+            seen_envs.append(kwargs["env"])
+            seen_cmds.append(cmd)
+            ack_lines = []
+            closed = {"stdin": False}
+
+            class _Stdin:
+                def write(self, text):
+                    for raw in text.splitlines():
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        task = json.loads(raw)
+                        shard_id = task["shard_id"]
+                        tid = task["task_id"]
+                        indices = task["trial_indices"]
+                        shard_path = Path(task["shard_result_path"])
+                        shard_path.parent.mkdir(parents=True, exist_ok=True)
+                        video_dir = Path(task["video_dir"])
+                        if not task.get("no_videos", False):
+                            video_dir.mkdir(parents=True, exist_ok=True)
+                            (video_dir / "rollout.mp4").write_bytes(b"mp4")
+                        if fail_shard_id is not None and shard_id == fail_shard_id:
+                            payload = {
+                                "status": "FAIL",
+                                "shard_id": shard_id,
+                                "suite": task["suite"],
+                                "task_id": tid,
+                                "trial_indices": indices,
+                                "seed": task["seed"],
+                                "episodes_completed": 0,
+                                "episodes_succeeded": 0,
+                                "elapsed_seconds": 0.1,
+                                "rpc_samples": [],
+                                "error": "Simulated shard failure",
+                            }
+                        else:
+                            succeeded = len(indices) // 2 if len(indices) > 1 else (1 if tid % 2 == 0 else 0)
+                            samples = [[20.0 + tid, 10.0] for _ in indices]
+                            payload = {
+                                "status": "PASS",
+                                "shard_id": shard_id,
+                                "suite": task["suite"],
+                                "task_id": tid,
+                                "trial_indices": indices,
+                                "seed": task["seed"],
+                                "episodes_completed": len(indices),
+                                "episodes_succeeded": succeeded,
+                                "task_success_rate": succeeded / len(indices),
+                                "elapsed_seconds": 0.25,
+                                "rpc_samples": samples,
+                            }
+                        shard_path.write_text(json.dumps(payload), encoding="utf-8")
+                        ack_lines.append(json.dumps({
+                            "shard_id": shard_id,
+                            "status": payload["status"],
+                            "episodes_completed": payload["episodes_completed"],
+                            "episodes_succeeded": payload["episodes_succeeded"],
+                            "elapsed_seconds": payload["elapsed_seconds"],
+                            "error": payload.get("error"),
+                        }) + "\n")
+
+                def flush(self):
+                    return None
+
+                def close(self):
+                    closed["stdin"] = True
+
+                @property
+                def closed(self):
+                    return closed["stdin"]
+
+            class _Stdout:
+                def readline(self):
+                    return ack_lines.pop(0) if ack_lines else ""
+
+            return SimpleNamespace(
+                stdin=_Stdin(),
+                stdout=_Stdout(),
+                poll=lambda: 0 if closed["stdin"] else None,
+                wait=lambda timeout=None: 0,
+                terminate=lambda: None,
+                kill=lambda: None,
+            )
+
+        return factory
+
     def test_parallel_workers_fan_out_and_aggregate(self):
         for save in (False, True):
             with self.subTest(save=save), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 output = root / "parallel_eval"
                 seen_envs = []
-                created_task_dirs = []
-
-                def fake_popen(cmd, **kwargs):
-                    seen_envs.append(kwargs["env"])
-                    tid = int(cmd[cmd.index("--task-id") + 1])
-                    task_dir = Path(cmd[cmd.index("--output-dir") + 1])
-                    created_task_dirs.append(task_dir)
-                    videos = task_dir / "videos"
-                    videos.mkdir(parents=True)
-                    if "--no-videos" not in cmd:
-                        (videos / f"rollout_task_{tid}.mp4").write_bytes(b"mp4")
-                    succeeded = 1 if tid % 2 == 0 else 0
-                    (task_dir / "result.json").write_text(json.dumps({
-                        "status": "PASS",
-                        "task_id": tid,
-                        "episodes_completed": 2,
-                        "episodes_succeeded": succeeded,
-                        "task_success_rate": succeeded / 2,
-                        "elapsed_seconds": 0.5,
-                    }))
-                    return SimpleNamespace(wait=lambda: 0, poll=lambda: 0, terminate=lambda: None, kill=lambda: None)
+                seen_cmds = []
 
                 argv = ["eval_libero", "--host", "127.0.0.1", "--port", "8000", "--trials", "2", "--workers", "4"]
                 if save:
@@ -306,15 +374,20 @@ class EvalEntrypointTests(unittest.TestCase):
                      contextlib.redirect_stdout(console), \
                      mock.patch.object(runtime, "in_container", return_value=True), \
                      mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"variant": "official"}}), \
-                     mock.patch.object(eval_libero.subprocess, "Popen", side_effect=fake_popen):
+                     mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
                     eval_libero.main()
 
                 report = json.loads(console.getvalue())
                 self.assertEqual(report["status"], "PASS")
                 self.assertEqual(report["workers"], 4)
+                self.assertEqual(len(seen_cmds), 4)
+                self.assertTrue(all("pipeline.eval.eval_worker" in cmd for cmd in seen_cmds))
                 self.assertEqual(report["episodes_completed"], 20)
-                self.assertEqual(report["episodes_succeeded"], 5)
-                self.assertAlmostEqual(report["task_success_rate"], 0.25)
+                self.assertEqual(report["episodes_succeeded"], 10)
+                self.assertAlmostEqual(report["task_success_rate"], 0.5)
+                self.assertEqual(report["rpc_timing"]["requests"], 20)
+                self.assertEqual(report["rpc_timing"]["server_infer_ms"]["p50"], 10.0)
+                self.assertIsNotNone(report["episodes_per_min"])
                 self.assertEqual([item["task_id"] for item in report["tasks"]], list(range(10)))
                 self.assertTrue(all(env["OMP_NUM_THREADS"] == "1" and env["LP_NUM_THREADS"] == "1" for env in seen_envs))
                 if save:
@@ -322,27 +395,12 @@ class EvalEntrypointTests(unittest.TestCase):
                     self.assertEqual(len(list((output / "videos").glob("*.mp4"))), 10)
                 else:
                     self.assertEqual(list(root.iterdir()), [])
-                    self.assertTrue(all(not d.exists() for d in created_task_dirs))
 
-    def test_parallel_workers_reports_failure_when_task_fails(self):
+    def test_parallel_workers_reports_failure_when_shard_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "parallel_fail"
-
-            def fake_popen(cmd, **kwargs):
-                tid = int(cmd[cmd.index("--task-id") + 1])
-                task_dir = Path(cmd[cmd.index("--output-dir") + 1])
-                task_dir.mkdir(parents=True)
-                if tid == 3:
-                    return SimpleNamespace(wait=lambda: 1, poll=lambda: 1, terminate=lambda: None, kill=lambda: None)
-                (task_dir / "result.json").write_text(json.dumps({
-                    "status": "PASS",
-                    "task_id": tid,
-                    "episodes_completed": 1,
-                    "episodes_succeeded": 1,
-                    "task_success_rate": 1.0,
-                    "elapsed_seconds": 0.2,
-                }))
-                return SimpleNamespace(wait=lambda: 0, poll=lambda: 0, terminate=lambda: None, kill=lambda: None)
+            seen_envs = []
+            seen_cmds = []
 
             argv = ["eval_libero", "--host", "127.0.0.1", "--port", "8000", "--trials", "1", "--workers", "3",
                     "--no-videos", "--output-dir", str(output)]
@@ -350,13 +408,114 @@ class EvalEntrypointTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()), \
                  mock.patch.object(runtime, "in_container", return_value=True), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
-                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=fake_popen), \
-                 self.assertRaisesRegex(RuntimeError, "Parallel LIBERO tasks failed"):
+                 mock.patch.object(eval_libero.subprocess, "Popen",
+                                   side_effect=self._fake_worker_popen(seen_envs, seen_cmds, fail_shard_id="task_03_trials_00_00")), \
+                 self.assertRaisesRegex(RuntimeError, "Pooled LIBERO evaluation failed"):
                 eval_libero.main()
             saved = json.loads((output / "result.json").read_text())
             self.assertEqual(saved["status"], "FAIL")
             self.assertEqual(saved["tasks"][3]["status"], "FAIL")
-            self.assertEqual(saved["tasks"][3]["returncode"], 1)
+
+    def test_single_task_parallel_sharding_and_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "single_task_resume"
+            seen_envs = []
+            seen_cmds = []
+            argv = [
+                "eval_libero", "--host", "127.0.0.1", "--port", "8000",
+                "--suite", "libero_10", "--task-id", "8", "--trials", "4",
+                "--workers", "2", "--shard-trials", "2", "--no-videos", "--output-dir", str(output),
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
+                eval_libero.main()
+
+            first = json.loads((output / "result.json").read_text())
+            self.assertEqual(first["status"], "PASS")
+            self.assertEqual(first["shards_summary"]["total"], 2)
+            self.assertEqual(first["shards_summary"]["executed"], 2)
+            self.assertEqual(first["episodes_completed"], 4)
+            self.assertEqual(first["rpc_timing"]["requests"], 4)
+
+            # Delete 1 shard and resume: only 1 shard should re-run.
+            (output / "shards/task_08_trials_02_03.json").unlink()
+            seen_cmds.clear()
+            console = io.StringIO()
+            with mock.patch.object(sys, "argv", [*argv, "--resume"]), \
+                 contextlib.redirect_stdout(console), \
+                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
+                eval_libero.main()
+
+            resumed = json.loads(console.getvalue())
+            self.assertEqual(resumed["status"], "PASS")
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertEqual(resumed["shards_summary"]["resumed"], 1)
+            self.assertEqual(resumed["shards_summary"]["executed"], 1)
+            self.assertEqual(resumed["episodes_completed"], 4)
+            self.assertEqual(resumed["rpc_timing"]["requests"], 4)
+
+    def test_docker_resume_allows_existing_output_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            ws = root / "ws"
+            ws.mkdir()
+            existing_out = root / "eval_resume"
+            existing_out.mkdir()
+            cmd = docker_runtime.build_docker_command(
+                module="pipeline.eval.eval_libero",
+                inner_args=["--host", "127.0.0.1", "--port", "8000", "--resume"],
+                workspace=ws,
+                output_dir=existing_out,
+                allow_existing_output=True,
+            )
+            self.assertIn(f"{existing_out.parent}:/output_parent", cmd)
+            self.assertIn("--resume", cmd[-1])
+
+    def test_reconnecting_timed_client_retries_and_fails_fast(self):
+        from pipeline.eval import eval_worker
+
+        attempts = {"count": 0}
+
+        class _FlakyClient:
+            def __init__(self, host, port):
+                self.host = host
+                self.port = port
+
+            def infer(self, obs):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise ConnectionResetError("dropped")
+                return {"actions": [[0.0] * 7] * 10, "server_timing": {"infer_ms": 9.5}}
+
+            def close(self):
+                return None
+
+        client = eval_worker._ReconnectingTimedClient(
+            _FlakyClient, "127.0.0.1", 8000, max_retries=2, retry_backoff_base=0.0
+        )
+        resp = client.infer({"observation/state": [0.0] * 8})
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(len(client.rpc_samples), 1)
+        self.assertEqual(client.rpc_samples[0][1], 9.5)
+        self.assertIn("actions", resp)
+
+        class _DeadClient:
+            def __init__(self, host, port):
+                pass
+
+            def infer(self, obs):
+                raise ConnectionResetError("still down")
+
+        dead = eval_worker._ReconnectingTimedClient(
+            _DeadClient, "127.0.0.1", 8000, max_retries=2, retry_backoff_base=0.0
+        )
+        with self.assertRaises(eval_worker.FatalPolicyConnectionError):
+            dead.infer({})
 
     def test_run_evaluation_records_rpc_timing_and_episodes_per_min(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -405,47 +564,6 @@ class EvalEntrypointTests(unittest.TestCase):
             self.assertEqual(report["rpc_timing"]["server_infer_ms"]["p50"], 12.5)
             self.assertEqual(report["rpc_timing"]["client_rtt_ms"]["count"], 3)
             self.assertEqual(report["rpc_timing"]["network_overhead_ms"]["count"], 3)
-
-    def test_parallel_workers_aggregate_and_cleanup_rpc_samples(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "parallel_rpc"
-            sample_paths = []
-
-            def fake_popen(cmd, **kwargs):
-                self.assertEqual(kwargs["env"].get("OPENPI_RECORD_RPC_SAMPLES"), "1")
-                tid = int(cmd[cmd.index("--task-id") + 1])
-                task_dir = Path(cmd[cmd.index("--output-dir") + 1])
-                task_dir.mkdir(parents=True)
-                samples_file = task_dir / "rpc_samples.json"
-                samples_file.write_text(json.dumps([[20.0 + tid, 10.0]]))
-                sample_paths.append(samples_file)
-                (task_dir / "result.json").write_text(json.dumps({
-                    "status": "PASS",
-                    "task_id": tid,
-                    "episodes_completed": 1,
-                    "episodes_succeeded": 1,
-                    "task_success_rate": 1.0,
-                    "elapsed_seconds": 0.5,
-                    "rpc_timing": {"requests": 1},
-                }))
-                return SimpleNamespace(wait=lambda: 0, poll=lambda: 0, terminate=lambda: None, kill=lambda: None)
-
-            argv = ["eval_libero", "--host", "127.0.0.1", "--port", "8000", "--trials", "1", "--workers", "2",
-                    "--no-videos", "--output-dir", str(output)]
-            with mock.patch.object(sys, "argv", argv), \
-                 contextlib.redirect_stdout(io.StringIO()), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
-                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
-                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=fake_popen):
-                eval_libero.main()
-
-            saved = json.loads((output / "result.json").read_text())
-            self.assertEqual(saved["status"], "PASS")
-            self.assertEqual(saved["rpc_timing"]["requests"], 10)
-            self.assertEqual(saved["rpc_timing"]["server_infer_ms"]["p50"], 10.0)
-            self.assertEqual(saved["rpc_timing"]["client_rtt_ms"]["mean"], 24.5)
-            self.assertIsNotNone(saved["episodes_per_min"])
-            self.assertTrue(all(not path.exists() for path in sample_paths))
 
 
 if __name__ == "__main__":

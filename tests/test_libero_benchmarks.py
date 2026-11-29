@@ -180,7 +180,7 @@ class BenchmarkL1Tests(unittest.TestCase):
 
             self.assertEqual(len(seen_cmds), 2)
             self.assertIn("--workers", seen_cmds[0])
-            self.assertNotIn("--workers", seen_cmds[1])
+            self.assertEqual(seen_cmds[1][seen_cmds[1].index("--workers") + 1], "2")
             self.assertIn("--docker", seen_cmds[0])
             self.assertIn("--no-videos", seen_cmds[0])
 

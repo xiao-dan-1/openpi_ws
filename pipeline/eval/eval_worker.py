@@ -1,0 +1,319 @@
+"""Persistent LIBERO simulation worker process for pooled trial-level evaluation."""
+import argparse
+import contextlib
+import gc
+import importlib.util
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import sys
+import time
+from unittest.mock import patch
+
+from pipeline.common.config import WORKSPACE
+from pipeline.common.metrics import extract_server_infer_ms, summarize_rpc_samples
+from pipeline.inference.policy_rpc import prepare_client
+
+
+class FatalPolicyConnectionError(BaseException):
+    """Raised when policy server reconnection fails, aborting the shard immediately."""
+
+
+class _TrialSliceSuite:
+    n_tasks = 1
+
+    def __init__(self, suite, task_id, trial_indices):
+        if not 0 <= task_id < suite.n_tasks:
+            raise ValueError("task-id must be in 0..{}, got {}".format(suite.n_tasks - 1, task_id))
+        self._suite = suite
+        self._task_id = task_id
+        self._trial_indices = list(trial_indices)
+
+    def get_task(self, _index):
+        return self._suite.get_task(self._task_id)
+
+    def get_task_init_states(self, _index):
+        all_states = self._suite.get_task_init_states(self._task_id)
+        return [all_states[index] for index in self._trial_indices]
+
+    def __getattr__(self, name):
+        return getattr(self._suite, name)
+
+
+def _is_transient_rpc_error(exc):
+    if isinstance(exc, (OSError, EOFError, TimeoutError, ConnectionError)):
+        return True
+    module_name = getattr(type(exc), "__module__", "") or ""
+    return module_name.startswith("websockets")
+
+
+class _ReconnectingTimedClient:
+    """Persistent WebSocket client with bounded reconnect on transient drops."""
+
+    def __init__(self, client_cls, host, port, *, max_retries=3, retry_backoff_base=0.5):
+        self._client_cls = client_cls
+        self._host = host
+        self._port = port
+        self._max_retries = int(max_retries)
+        self._retry_backoff_base = float(retry_backoff_base)
+        self._client = None
+        self.rpc_samples = []
+
+    def _ensure_connected(self):
+        if self._client is None:
+            self._client = self._client_cls(self._host, self._port)
+        return self._client
+
+    def close(self):
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+            return
+        ws = getattr(client, "_ws", None)
+        ws_close = getattr(ws, "close", None)
+        if callable(ws_close):
+            try:
+                ws_close()
+            except Exception:
+                pass
+
+    def infer(self, obs):
+        last_exc = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                client = self._ensure_connected()
+                started = time.perf_counter()
+                response = client.infer(obs)
+                client_rtt_ms = (time.perf_counter() - started) * 1000.0
+                self.rpc_samples.append([client_rtt_ms, extract_server_infer_ms(response)])
+                return response
+            except Exception as exc:
+                if not _is_transient_rpc_error(exc):
+                    raise
+                last_exc = exc
+                self.close()
+                if attempt >= self._max_retries:
+                    break
+                delay = self._retry_backoff_base * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+        raise FatalPolicyConnectionError(
+            "Policy server connection failed after {} retries: {}".format(self._max_retries, last_exc)
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._ensure_connected(), name)
+
+
+def _atomic_write_json(path, payload):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(target))
+
+
+def _load_official_evaluator(workspace):
+    path = Path(workspace) / "openpi/examples/libero/main.py"
+    spec = importlib.util.spec_from_file_location("_pipeline_libero_evaluator", path)
+    official = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = official
+    spec.loader.exec_module(official)
+    return official
+
+
+def _run_shard(task, official, client, evaluation_log_cls):
+    shard_id = task["shard_id"]
+    suite_name = task["suite"]
+    task_id = int(task["task_id"])
+    trial_indices = [int(i) for i in task["trial_indices"]]
+    seed = int(task["seed"])
+    no_videos = bool(task.get("no_videos", False))
+    video_dir = Path(task["video_dir"])
+    shard_result_path = Path(task["shard_result_path"])
+
+    client.rpc_samples = []
+    capture = evaluation_log_cls()
+    logging.getLogger().addHandler(capture)
+    started = time.monotonic()
+    created_envs = []
+
+    report = {
+        "status": "FAIL",
+        "shard_id": shard_id,
+        "suite": suite_name,
+        "task_id": task_id,
+        "trial_indices": trial_indices,
+        "seed": seed,
+        "no_videos": no_videos,
+        "episodes_completed": 0,
+        "episodes_succeeded": 0,
+        "task_success_rate": None,
+        "elapsed_seconds": 0.0,
+        "rpc_samples": [],
+        "rpc_timing": None,
+        "runtime_errors": [],
+    }
+    try:
+        eval_args = official.Args(
+            host=client._host,
+            port=client._port,
+            task_suite_name=suite_name,
+            num_trials_per_task=len(trial_indices),
+            seed=seed,
+            video_out_path=str(video_dir),
+        )
+        with contextlib.ExitStack() as stack:
+            real_get_benchmark_dict = official.benchmark.get_benchmark_dict
+
+            def filtered_benchmark_dict():
+                original = real_get_benchmark_dict()
+                factory = original[suite_name]
+                return {**original, suite_name: lambda: _TrialSliceSuite(factory(), task_id, trial_indices)}
+
+            stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", filtered_benchmark_dict))
+            if no_videos and hasattr(official, "imageio"):
+                stack.enter_context(patch.object(official.imageio, "mimwrite", lambda *a, **kw: None))
+            if hasattr(official, "_get_libero_env"):
+                real_get_env = official._get_libero_env
+
+                def tracked_get_env(*env_args, **env_kwargs):
+                    env, desc = real_get_env(*env_args, **env_kwargs)
+                    created_envs.append(env)
+                    return env, desc
+
+                stack.enter_context(patch.object(official, "_get_libero_env", tracked_get_env))
+            if (hasattr(official, "_websocket_client_policy")
+                    and hasattr(official._websocket_client_policy, "WebsocketClientPolicy")):
+                stack.enter_context(
+                    patch.object(
+                        official._websocket_client_policy,
+                        "WebsocketClientPolicy",
+                        lambda *_args, **_kwargs: client,
+                    )
+                )
+            official.eval_libero(eval_args)
+        if capture.errors:
+            raise RuntimeError("Official evaluator logged runtime errors: {}".format(capture.errors[0]))
+        if capture.total_episodes != len(trial_indices) or capture.success_rate is None:
+            raise RuntimeError(
+                "Expected {} episodes in shard {}, got {}".format(
+                    len(trial_indices), shard_id, capture.total_episodes
+                )
+            )
+        episodes_succeeded = (
+            capture.total_successes
+            if capture.total_successes is not None
+            else round(capture.success_rate * capture.total_episodes)
+        )
+        elapsed = round(time.monotonic() - started, 3)
+        samples = list(client.rpc_samples)
+        report.update(
+            status="PASS",
+            episodes_completed=capture.total_episodes,
+            episodes_succeeded=episodes_succeeded,
+            task_success_rate=capture.success_rate,
+            elapsed_seconds=elapsed,
+            rpc_samples=samples,
+            rpc_timing=summarize_rpc_samples(samples),
+        )
+    except (Exception, FatalPolicyConnectionError) as error:
+        report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        report["rpc_samples"] = list(client.rpc_samples)
+        report["rpc_timing"] = summarize_rpc_samples(report["rpc_samples"])
+        report["error"] = "{}: {}".format(type(error).__name__, error)
+    finally:
+        logging.getLogger().removeHandler(capture)
+        report["runtime_errors"] = capture.errors
+        for env in created_envs:
+            close_fn = getattr(env, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        created_envs.clear()
+        gc.collect()
+        if no_videos and video_dir.is_dir():
+            shutil.rmtree(str(video_dir), ignore_errors=True)
+        _atomic_write_json(shard_result_path, report)
+
+    return {
+        "shard_id": shard_id,
+        "status": report["status"],
+        "episodes_completed": report["episodes_completed"],
+        "episodes_succeeded": report["episodes_succeeded"],
+        "elapsed_seconds": report["elapsed_seconds"],
+        "error": report.get("error"),
+    }
+
+
+def _setup_ipc_and_logging(log_file):
+    ipc_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+    if log_file is not None:
+        log_path = Path(log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        os.close(log_fd)
+        sys.stdout = open(1, "w", buffering=1, encoding="utf-8", closefd=False)
+        sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
+    else:
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+    os.environ["TQDM_DISABLE"] = "1"
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
+    return ipc_out
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--render-backend", choices=["osmesa", "egl"], default="osmesa")
+    parser.add_argument("--log-file", type=Path)
+    parser.add_argument("--max-retries", type=int, default=3)
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535 or args.max_retries < 0:
+        parser.error("--port must be in 1..65535 and --max-retries >= 0")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    ipc_out = _setup_ipc_and_logging(args.log_file)
+    from pipeline.eval.eval_libero import EvaluationLog, prepare_simulation
+
+    prepare_client(args.host)
+    prepare_simulation(args.render_backend)
+    official = _load_official_evaluator(WORKSPACE)
+    real_client_cls = official._websocket_client_policy.WebsocketClientPolicy
+    client = _ReconnectingTimedClient(
+        real_client_cls, args.host, args.port, max_retries=args.max_retries
+    )
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            task = json.loads(line)
+            ack = _run_shard(task, official, client, EvaluationLog)
+            ipc_out.write(json.dumps(ack) + "\n")
+            ipc_out.flush()
+    finally:
+        client.close()
+        ipc_out.close()
+
+
+if __name__ == "__main__":
+    main()

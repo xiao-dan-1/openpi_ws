@@ -28,7 +28,7 @@ def _build_slices(args):
                 "suite": "libero_10",
                 "task_id": 8,
                 "trials": 2,
-                "workers": 1,
+                "workers": min(args.workers, 2),
             }
         )
     return slices

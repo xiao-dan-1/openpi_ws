@@ -28,7 +28,7 @@ def _no_proxy_value(host=None):
 
 
 def build_docker_command(*, module, inner_args, workspace, image=DEFAULT_IMAGE,
-                         render_backend="egl", host=None, output_dir=None):
+                         render_backend="egl", host=None, output_dir=None, allow_existing_output=False):
     workspace = Path(workspace).resolve()
     args = list(inner_args)
     cmd = [
@@ -64,9 +64,9 @@ def build_docker_command(*, module, inner_args, workspace, image=DEFAULT_IMAGE,
     chown_trap = ""
     if output_dir is not None:
         resolved_output = Path(output_dir).resolve()
-        if resolved_output.exists():
+        if resolved_output.exists() and not allow_existing_output:
             raise FileExistsError(f"Output directory already exists: {resolved_output}")
-        resolved_output.parent.mkdir(parents=True, exist_ok=True)
+        resolved_output.mkdir(parents=True, exist_ok=True) if allow_existing_output else resolved_output.parent.mkdir(parents=True, exist_ok=True)
         container_output = CONTAINER_OUTPUT_PARENT / resolved_output.name
         cmd += ["-v", f"{resolved_output.parent}:{CONTAINER_OUTPUT_PARENT}"]
         args += ["--output-dir", str(container_output)]
@@ -88,7 +88,7 @@ def build_docker_command(*, module, inner_args, workspace, image=DEFAULT_IMAGE,
 
 
 def run_in_docker(*, module, inner_args, workspace, image=DEFAULT_IMAGE,
-                  render_backend="egl", host=None, output_dir=None):
+                  render_backend="egl", host=None, output_dir=None, allow_existing_output=False):
     if shutil.which("docker") is None:
         raise RuntimeError("docker executable not found for --docker or --image")
     cmd = build_docker_command(
@@ -99,6 +99,7 @@ def run_in_docker(*, module, inner_args, workspace, image=DEFAULT_IMAGE,
         render_backend=render_backend,
         host=host,
         output_dir=output_dir,
+        allow_existing_output=allow_existing_output,
     )
     completed = subprocess.run(cmd, check=False)
     return completed.returncode

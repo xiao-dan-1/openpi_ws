@@ -239,6 +239,8 @@ class ServePolicyTests(unittest.TestCase):
             ["--gpu", "bad", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999"],
             ["--gpu", "0", "--policy.config", "unknown", "--policy.dir", "checkpoints/pi05_q5/demo/15999"],
             ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--port", "0"],
+            ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--max-batch-size", "0"],
+            ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--batch-timeout-ms", "-1"],
             ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--memory-fraction", "nan"],
             ["--gpu", "0", "--policy.config", "pi05_q5"],
             ["--gpu", "0", "--policy.dir", "checkpoints/pi05_q5/demo/15999"],
@@ -291,6 +293,43 @@ class ServePolicyTests(unittest.TestCase):
         self.policy.infer.assert_not_called()
         self.assertIsNone(self.report.call_args.args[0]["warmup_seconds"])
         self.server.return_value.serve_forever.assert_called_once()
+
+    def test_max_batch_size_uses_dynamic_batch_server_and_compile_cache(self):
+        self.fixture("pi05_libero")
+        cache_dir = self.root / "jax_cache"
+        runner_inst = SimpleNamespace(
+            warmup=mock.Mock(return_value={"1": 0.2, "4": 0.3}),
+        )
+        batch_server_cls = mock.Mock()
+        with mock.patch("pipeline.inference.batched_server.BatchedPolicyRunner", return_value=runner_inst) as runner_cls, \
+             mock.patch("pipeline.inference.batched_server.DynamicBatchPolicyServer", batch_server_cls):
+            self.invoke(
+                "--max-batch-size", "4",
+                "--batch-timeout-ms", "5",
+                "--compile-cache-dir", str(cache_dir),
+                policy_config="pi05_libero",
+            )
+        self.assertTrue(cache_dir.is_dir())
+        self.assertEqual(os.environ["JAX_COMPILATION_CACHE_DIR"], str(cache_dir.resolve()))
+        runner_cls.assert_called_once_with(self.policy, max_batch_size=4)
+        runner_inst.warmup.assert_called_once()
+        self.server.assert_not_called()
+        batch_server_cls.assert_called_once()
+        kwargs = batch_server_cls.call_args.kwargs
+        self.assertEqual(kwargs["max_batch_size"], 4)
+        self.assertEqual(kwargs["batch_timeout_ms"], 5.0)
+        self.assertEqual(kwargs["metadata"]["pipeline"]["checkpoint_step"], 15999)
+        batch_server_cls.return_value.serve_forever.assert_called_once()
+        report = self.report.call_args.args[0]
+        self.assertEqual(report["warmup_buckets"], {"1": 0.2, "4": 0.3})
+        self.assertEqual(report["compile_cache_dir"], str(cache_dir.resolve()))
+
+    def test_no_compile_cache_skips_setting_cache_dir(self):
+        self.fixture("pi05_libero")
+        os.environ.pop("JAX_COMPILATION_CACHE_DIR", None)
+        self.invoke("--no-compile-cache", policy_config="pi05_libero")
+        self.assertNotIn("JAX_COMPILATION_CACHE_DIR", os.environ)
+        self.assertIsNone(self.report.call_args.args[0]["compile_cache_dir"])
 
 
 if __name__ == "__main__":

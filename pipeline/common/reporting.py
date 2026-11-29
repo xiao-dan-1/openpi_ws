@@ -15,12 +15,12 @@ def emit_report(report, output=None):
 
 
 @contextmanager
-def artifact_directory(output_dir):
+def artifact_directory(output_dir, *, exist_ok=False):
     """Keep explicitly requested artifacts; otherwise clean up temporary I/O."""
     if output_dir is None:
         with tempfile.TemporaryDirectory(prefix="openpi-check-") as temporary:
             yield Path(temporary)
     else:
         output = Path(output_dir).resolve()
-        output.mkdir(parents=True)
+        output.mkdir(parents=True, exist_ok=exist_ok)
         yield output

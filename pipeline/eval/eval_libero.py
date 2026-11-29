@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -125,6 +126,10 @@ def _forward_args(args):
         forwarded += ["--task-id", str(args.task_id)]
     if args.workers > 1:
         forwarded += ["--workers", str(args.workers)]
+    if args.shard_trials is not None:
+        forwarded += ["--shard-trials", str(args.shard_trials)]
+    if args.resume:
+        forwarded.append("--resume")
     if args.no_videos:
         forwarded.append("--no-videos")
     return forwarded
@@ -141,7 +146,11 @@ def main():
     parser.add_argument("--task-id", type=int, default=None,
                         help="Optional single task index within the suite (default: evaluate all 10 tasks)")
     parser.add_argument("--workers", type=int, default=1,
-                        help="Concurrent task worker processes for full-suite evaluation (default: %(default)s)")
+                        help="Persistent worker processes for shard-parallel evaluation (default: %(default)s)")
+    parser.add_argument("--shard-trials", type=int, default=None,
+                        help="Max trials per work shard when using --workers > 1 or --resume")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume an interrupted evaluation in --output-dir by skipping PASS shards")
     parser.add_argument("--no-videos", action="store_true",
                         help="Skip MP4 rollout video encoding during evaluation")
     parser.add_argument("--seed", type=int, default=7)
@@ -151,16 +160,20 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.trials <= 50 or not 1 <= args.port <= 65535 or (args.task_id is not None and args.task_id < 0):
         parser.error("trials must be 1..50; port 1..65535; task-id >= 0")
+    if args.task_id is not None and args.task_id >= SUITE_TASK_COUNTS[args.suite]:
+        parser.error(f"task-id must be < {SUITE_TASK_COUNTS[args.suite]} for {args.suite}")
     if args.workers < 1:
         parser.error("workers must be >= 1")
-    if args.workers > 1 and args.task_id is not None:
-        parser.error("--workers > 1 cannot be combined with --task-id")
+    if args.shard_trials is not None and args.shard_trials < 1:
+        parser.error("shard-trials must be >= 1")
+    if args.resume and args.output_dir is None:
+        parser.error("--resume requires --output-dir")
     if dispatch_simulation(parser, args, module="pipeline.eval.eval_libero", workspace=WORKSPACE,
-                           docker_args=_forward_args(args), host=args.host):
+                           docker_args=_forward_args(args), host=args.host, allow_existing_output=args.resume):
         return
-    with artifact_directory(args.output_dir) as output:
-        if args.workers > 1:
-            run_parallel_evaluation(args, output)
+    with artifact_directory(args.output_dir, exist_ok=args.resume) as output:
+        if args.workers > 1 or args.resume:
+            run_pooled_evaluation(args, output)
         else:
             run_evaluation(args, output)
 
@@ -178,137 +191,326 @@ def _terminate_processes(processes):
                 proc.wait()
 
 
-def run_parallel_evaluation(args, output):
+def _resolve_shard_trials(task_id, num_tasks, trials, workers, shard_trials):
+    if shard_trials is not None:
+        return int(shard_trials)
+    if task_id is not None:
+        if trials >= workers * 2:
+            return min(5, max(1, (trials + workers * 2 - 1) // (workers * 2)))
+        return max(1, (trials + workers - 1) // workers)
+    if trials == 1:
+        return 1
+    return max(1, min(10, (num_tasks * trials + workers * 2 - 1) // (workers * 2)))
+
+
+def build_shards(suite, task_id, trials, workers, shard_trials=None):
+    """Build deterministic (task_id, trial_indices) work shards."""
+    task_ids = [task_id] if task_id is not None else list(range(SUITE_TASK_COUNTS[suite]))
+    step = _resolve_shard_trials(task_id, len(task_ids), trials, workers, shard_trials)
+    shards = []
+    for tid in task_ids:
+        for start in range(0, trials, step):
+            indices = list(range(start, min(start + step, trials)))
+            shard_id = f"task_{tid:02d}_trials_{indices[0]:02d}_{indices[-1]:02d}"
+            shards.append({
+                "shard_id": shard_id,
+                "suite": suite,
+                "task_id": tid,
+                "trial_indices": indices,
+            })
+    return shards, step
+
+
+def _is_valid_resumed_shard(data, shard, suite, seed):
+    if not isinstance(data, dict):
+        return False
+    expected_len = len(shard["trial_indices"])
+    return (
+        data.get("status") == "PASS"
+        and data.get("shard_id") == shard["shard_id"]
+        and data.get("suite") == suite
+        and data.get("seed") == seed
+        and data.get("task_id") == shard["task_id"]
+        and data.get("trial_indices") == shard["trial_indices"]
+        and data.get("episodes_completed") == expected_len
+    )
+
+
+def run_pooled_evaluation(args, output):
     logging.basicConfig(level=logging.INFO, force=True)
     metadata = read_server_metadata(args.host, args.port)
-    num_tasks = SUITE_TASK_COUNTS[args.suite]
-    effective_workers = min(args.workers, num_tasks)
     started = time.monotonic()
-    tasks_root = output / "tasks"
-    tasks_root.mkdir(parents=True, exist_ok=True)
+
+    shards_dir = output / "shards"
+    workers_dir = output / "workers"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    workers_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_path = output / "shards_manifest.json"
+    requested_shard_trials = args.shard_trials
+    if args.resume and manifest_path.is_file():
+        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for key, value in (
+            ("suite", args.suite),
+            ("task_id", args.task_id),
+            ("trials_per_task", args.trials),
+            ("seed", args.seed),
+        ):
+            if existing_manifest.get(key) != value:
+                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
+        recorded_pipeline = existing_manifest.get("pipeline_identity")
+        current_pipeline = metadata.get("pipeline")
+        if recorded_pipeline is not None and current_pipeline is not None and recorded_pipeline != current_pipeline:
+            raise ValueError("Resume server metadata differs from original evaluation")
+        recorded_shard_trials = existing_manifest.get("shard_trials")
+        if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
+            requested_shard_trials = recorded_shard_trials
+        elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
+            raise ValueError(
+                f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
+            )
+
+    shards, effective_shard_trials = build_shards(
+        args.suite, args.task_id, args.trials, args.workers, requested_shard_trials
+    )
+    if not manifest_path.is_file():
+        manifest_payload = {
+            "suite": args.suite,
+            "task_id": args.task_id,
+            "trials_per_task": args.trials,
+            "seed": args.seed,
+            "shard_trials": effective_shard_trials,
+            "pipeline_identity": metadata.get("pipeline"),
+        }
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+
+    shard_reports = {}
+    resumed_ids = []
+    pending_shards = []
+    for shard in shards:
+        shard_path = shards_dir / f"{shard['shard_id']}.json"
+        if args.resume and shard_path.is_file():
+            try:
+                existing = json.loads(shard_path.read_text(encoding="utf-8"))
+            except ValueError:
+                existing = None
+            if _is_valid_resumed_shard(existing, shard, args.suite, args.seed):
+                shard_reports[shard["shard_id"]] = existing
+                resumed_ids.append(shard["shard_id"])
+                continue
+        pending_shards.append(shard)
+
+    effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
     report = {
         "status": "FAIL",
         "host": args.host,
         "port": args.port,
         "server_metadata": metadata,
         "suite": args.suite,
-        "task_id": None,
+        "task_id": args.task_id,
         "trials_per_task": args.trials,
         "seed": args.seed,
         "render_backend": args.render_backend,
-        "workers": effective_workers,
+        "workers": effective_workers if effective_workers > 0 else args.workers,
         "no_videos": args.no_videos,
+        "resume": args.resume,
         "output_dir": str(output) if args.output_dir is not None else None,
     }
+
     child_env = os.environ.copy()
     child_env["OMP_NUM_THREADS"] = "1"
     child_env["LP_NUM_THREADS"] = "1"
-    child_env["OPENPI_RECORD_RPC_SAMPLES"] = "1"
     if args.render_backend == "osmesa":
         child_env["CUDA_VISIBLE_DEVICES"] = ""
 
     active_lock = threading.Lock()
     active_procs = {}
+    results_lock = threading.Lock()
+    stop_event = threading.Event()
+    executed_ids = []
+    worker_errors = []
 
-    def run_task(task_id):
-        task_dir = tasks_root / f"task_{task_id}"
-        log_path = tasks_root / f"task_{task_id}.log"
+    work_queue = queue.Queue()
+    for shard in pending_shards:
+        work_queue.put(shard)
+
+    def run_worker(worker_index):
+        log_path = workers_dir / f"worker_{worker_index}.log"
         cmd = [
-            sys.executable, "-B", "-u", "-m", "pipeline.eval.eval_libero",
+            sys.executable, "-B", "-u", "-m", "pipeline.eval.eval_worker",
             "--host", args.host,
             "--port", str(args.port),
-            "--suite", args.suite,
-            "--task-id", str(task_id),
-            "--trials", str(args.trials),
-            "--seed", str(args.seed),
             "--render-backend", args.render_backend,
-            "--workers", "1",
-            "--output-dir", str(task_dir),
+            "--log-file", str(log_path),
         ]
-        if args.no_videos:
-            cmd.append("--no-videos")
-        task_started = time.monotonic()
-        with log_path.open("w", encoding="utf-8") as log_file:
-            proc = subprocess.Popen(cmd, cwd=str(WORKSPACE), env=child_env, stdout=log_file, stderr=subprocess.STDOUT)
-            with active_lock:
-                active_procs[id(proc)] = proc
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(WORKSPACE),
+            env=child_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        with active_lock:
+            active_procs[id(proc)] = proc
+        try:
+            while not stop_event.is_set():
+                try:
+                    shard = work_queue.get_nowait()
+                except queue.Empty:
+                    break
+                shard_id = shard["shard_id"]
+                shard_path = shards_dir / f"{shard_id}.json"
+                video_dir = shards_dir / f"{shard_id}_videos"
+                task_payload = {
+                    "shard_id": shard_id,
+                    "suite": shard["suite"],
+                    "task_id": shard["task_id"],
+                    "trial_indices": shard["trial_indices"],
+                    "seed": args.seed,
+                    "no_videos": args.no_videos,
+                    "video_dir": str(video_dir),
+                    "shard_result_path": str(shard_path),
+                }
+                proc.stdin.write(json.dumps(task_payload) + "\n")
+                proc.stdin.flush()
+                ack_line = proc.stdout.readline()
+                if not ack_line:
+                    returncode = proc.poll()
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:] if log_path.is_file() else ""
+                    with results_lock:
+                        worker_errors.append(
+                            f"Worker {worker_index} exited unexpectedly (code={returncode}) on {shard_id}: {tail}"
+                        )
+                    stop_event.set()
+                    break
+                ack = json.loads(ack_line)
+                if shard_path.is_file():
+                    shard_data = json.loads(shard_path.read_text(encoding="utf-8"))
+                else:
+                    shard_data = {
+                        "status": ack.get("status", "FAIL"),
+                        "shard_id": shard_id,
+                        "task_id": shard["task_id"],
+                        "trial_indices": shard["trial_indices"],
+                        "episodes_completed": ack.get("episodes_completed", 0),
+                        "episodes_succeeded": ack.get("episodes_succeeded", 0),
+                        "elapsed_seconds": ack.get("elapsed_seconds", 0.0),
+                        "rpc_samples": [],
+                        "error": ack.get("error") or "Missing shard result JSON",
+                    }
+                with results_lock:
+                    shard_reports[shard_id] = shard_data
+                    executed_ids.append(shard_id)
+                if args.output_dir is not None and not args.no_videos and video_dir.is_dir():
+                    dst_videos = output / "videos"
+                    dst_videos.mkdir(parents=True, exist_ok=True)
+                    for mp4 in video_dir.glob("*.mp4"):
+                        shutil.move(str(mp4), str(dst_videos / f"{shard_id}_{mp4.name}"))
+                    shutil.rmtree(str(video_dir), ignore_errors=True)
+                logging.info(
+                    "Shard %s (%d/%d pending) finished: status=%s, eps=%s, elapsed=%.1fs",
+                    shard_id, len(executed_ids), len(pending_shards),
+                    shard_data.get("status"), shard_data.get("episodes_completed"),
+                    shard_data.get("elapsed_seconds", 0.0),
+                )
+                if shard_data.get("status") != "PASS":
+                    with results_lock:
+                        worker_errors.append(f"Shard {shard_id} failed: {shard_data.get('error')}")
+                    stop_event.set()
+                    break
+        finally:
             try:
-                returncode = proc.wait()
-            finally:
-                with active_lock:
-                    active_procs.pop(id(proc), None)
-        task_elapsed = round(time.monotonic() - task_started, 3)
-        result_path = task_dir / "result.json"
-        if result_path.is_file():
-            task_report = json.loads(result_path.read_text(encoding="utf-8"))
-        else:
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:] if log_path.is_file() else ""
-            task_report = {
-                "status": "FAIL",
-                "task_id": task_id,
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    _terminate_processes([proc])
+            with active_lock:
+                active_procs.pop(id(proc), None)
+
+    try:
+        if effective_workers > 0:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                futures = [executor.submit(run_worker, idx) for idx in range(effective_workers)]
+                for future in futures:
+                    future.result()
+
+        task_buckets = {}
+        all_rpc_samples = []
+        failed_shards = []
+        for shard in shards:
+            shard_id = shard["shard_id"]
+            data = shard_reports.get(shard_id)
+            tid = shard["task_id"]
+            bucket = task_buckets.setdefault(tid, {
+                "task_id": tid,
                 "episodes_completed": 0,
                 "episodes_succeeded": 0,
-                "task_success_rate": None,
-                "error": f"Worker exited with code {returncode} without result.json: {tail}",
-            }
-        rpc_samples_path = task_dir / "rpc_samples.json"
-        task_rpc_samples = []
-        if rpc_samples_path.is_file():
-            task_rpc_samples = json.loads(rpc_samples_path.read_text(encoding="utf-8"))
-            rpc_samples_path.unlink()
-        summary = {
-            "task_id": task_id,
-            "status": task_report.get("status", "FAIL"),
-            "returncode": returncode,
-            "episodes_completed": task_report.get("episodes_completed", 0),
-            "episodes_succeeded": task_report.get("episodes_succeeded", 0),
-            "task_success_rate": task_report.get("task_success_rate"),
-            "elapsed_seconds": task_report.get("elapsed_seconds", task_elapsed),
-        }
-        if task_report.get("rpc_timing") is not None:
-            summary["rpc_timing"] = task_report["rpc_timing"]
-        if task_report.get("error"):
-            summary["error"] = task_report["error"]
-        return summary, task_dir, task_rpc_samples
+                "elapsed_seconds": 0.0,
+                "rpc_samples": [],
+                "status": "PASS",
+                "errors": [],
+            })
+            if data is None or data.get("status") != "PASS":
+                bucket["status"] = "FAIL"
+                failed_shards.append(shard_id)
+                if data and data.get("error"):
+                    bucket["errors"].append(data["error"])
+            if data is not None:
+                bucket["episodes_completed"] += int(data.get("episodes_completed") or 0)
+                bucket["episodes_succeeded"] += int(data.get("episodes_succeeded") or 0)
+                bucket["elapsed_seconds"] = round(bucket["elapsed_seconds"] + float(data.get("elapsed_seconds") or 0.0), 3)
+                samples = data.get("rpc_samples") or []
+                bucket["rpc_samples"].extend(samples)
+                all_rpc_samples.extend(samples)
 
-    task_results = []
-    all_rpc_samples = []
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
-            futures = {executor.submit(run_task, task_id): task_id for task_id in range(num_tasks)}
-            completed = 0
-            for future in concurrent.futures.as_completed(futures):
-                summary, task_dir, task_rpc_samples = future.result()
-                all_rpc_samples.extend(task_rpc_samples)
-                completed += 1
-                logging.info(
-                    "Task %d (%d/%d) finished: status=%s, rate=%s, elapsed=%.1fs",
-                    summary["task_id"], completed, num_tasks, summary["status"],
-                    summary["task_success_rate"], summary["elapsed_seconds"],
-                )
-                if args.output_dir is not None and not args.no_videos:
-                    src_videos = task_dir / "videos"
-                    if src_videos.is_dir():
-                        dst_videos = output / "videos"
-                        dst_videos.mkdir(parents=True, exist_ok=True)
-                        for mp4 in src_videos.glob("*.mp4"):
-                            shutil.move(str(mp4), str(dst_videos / mp4.name))
-                task_results.append(summary)
-        task_results.sort(key=lambda item: item["task_id"])
+        task_results = []
+        for tid in sorted(task_buckets):
+            bucket = task_buckets[tid]
+            completed = bucket["episodes_completed"]
+            succeeded = bucket["episodes_succeeded"]
+            entry = {
+                "task_id": tid,
+                "status": bucket["status"],
+                "episodes_completed": completed,
+                "episodes_succeeded": succeeded,
+                "task_success_rate": (succeeded / completed) if completed > 0 else None,
+                "elapsed_seconds": bucket["elapsed_seconds"],
+                "rpc_timing": summarize_rpc_samples(bucket["rpc_samples"]),
+            }
+            if bucket["errors"]:
+                entry["error"] = "; ".join(bucket["errors"])
+            task_results.append(entry)
+
         raw_elapsed = time.monotonic() - started
         elapsed = round(raw_elapsed, 3)
         report["tasks"] = task_results
         report["elapsed_seconds"] = elapsed
         report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
-        failures = [
-            item for item in task_results
-            if item["returncode"] != 0 or item["status"] != "PASS" or item["episodes_completed"] != args.trials
-        ]
-        if failures:
-            failed_ids = [item["task_id"] for item in failures]
-            raise RuntimeError(f"Parallel LIBERO tasks failed: {failed_ids}")
+        report["shards_summary"] = {
+            "total": len(shards),
+            "resumed": len(resumed_ids),
+            "executed": len(executed_ids),
+            "failed": len(failed_shards),
+            "shard_trials": effective_shard_trials,
+        }
+
+        if worker_errors or failed_shards:
+            detail = worker_errors[0] if worker_errors else f"Failed shards: {failed_shards}"
+            raise RuntimeError(f"Pooled LIBERO evaluation failed: {detail}")
+
         total_episodes = sum(item["episodes_completed"] for item in task_results)
         total_succeeded = sum(item["episodes_succeeded"] for item in task_results)
+        expected_total = (1 if args.task_id is not None else SUITE_TASK_COUNTS[args.suite]) * args.trials
+        if total_episodes != expected_total:
+            raise RuntimeError(f"Expected {expected_total} completed episodes, got {total_episodes}")
         episodes_per_min = round(total_episodes / (raw_elapsed / 60.0), 3) if raw_elapsed > 0 else None
         report.update(
             status="PASS",
@@ -316,7 +518,7 @@ def run_parallel_evaluation(args, output):
             episodes_succeeded=total_succeeded,
             task_success_rate=total_succeeded / total_episodes,
             episodes_per_min=episodes_per_min,
-            scope="Parallel task evaluation completed; PASS describes execution, not policy quality",
+            scope="Pooled shard evaluation completed; PASS describes execution, not policy quality",
         )
     except BaseException as error:
         with active_lock:

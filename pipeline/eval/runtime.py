@@ -14,7 +14,7 @@ def add_runtime_arguments(parser):
     parser.add_argument("--image", help=f"Select a Docker image (implies --docker, default: {DEFAULT_IMAGE})")
 
 
-def dispatch_simulation(parser, args, *, module, workspace, docker_args, host=None):
+def dispatch_simulation(parser, args, *, module, workspace, docker_args, host=None, allow_existing_output=False):
     """Return whether Docker has already run the simulation."""
     container = in_container()
     docker_requested = args.docker or args.image is not None
@@ -31,6 +31,7 @@ def dispatch_simulation(parser, args, *, module, workspace, docker_args, host=No
             render_backend=args.render_backend,
             host=host,
             output_dir=args.output_dir,
+            allow_existing_output=allow_existing_output,
         )
         if code:
             raise SystemExit(code)

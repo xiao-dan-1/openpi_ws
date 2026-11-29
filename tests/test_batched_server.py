@@ -1,0 +1,190 @@
+"""Unit tests for DynamicBatchPolicyServer and BatchedPolicyRunner."""
+import asyncio
+import concurrent.futures
+import threading
+import time
+import types
+import unittest
+import urllib.request
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from openpi_client import msgpack_numpy
+from openpi_client.websocket_client_policy import WebsocketClientPolicy
+
+from pipeline.inference import batched_server
+
+
+class _FakeModel:
+    action_horizon = 10
+    action_dim = 7
+
+    @staticmethod
+    def sample_actions(rng, observation, *, num_steps=10, noise=None):
+        del rng, num_steps
+        # Deterministic linear combination of state + base_0_rgb mean + noise so batch=1 and batch=4 match exactly.
+        img_mean = jnp.mean(observation.images["base_0_rgb"], axis=(1, 2, 3))[:, None, None]
+        state_term = observation.state[:, None, :7]
+        return noise + state_term * 0.5 + img_mean
+
+
+def _make_fake_policy(seed=0):
+    def input_transform(obs):
+        return {
+            "state": np.asarray(obs["observation/state"], dtype=np.float32),
+            "image": {
+                "base_0_rgb": np.asarray(obs["observation/image"], dtype=np.uint8),
+                "left_wrist_0_rgb": np.asarray(obs["observation/wrist_image"], dtype=np.uint8),
+            },
+            "image_mask": {
+                "base_0_rgb": np.True_,
+                "left_wrist_0_rgb": np.True_,
+            },
+        }
+
+    def output_transform(out):
+        return {"actions": np.asarray(out["actions"], dtype=np.float32)}
+
+    return types.SimpleNamespace(
+        _model=_FakeModel(),
+        _input_transform=input_transform,
+        _output_transform=output_transform,
+        _sample_actions=_FakeModel.sample_actions,
+        _sample_kwargs={"num_steps": 10},
+        _rng=jax.random.key(seed),
+        _is_pytorch_model=False,
+        metadata={"test": True},
+    )
+
+
+def _sample_obs(val):
+    return {
+        "observation/state": np.full((8,), val, dtype=np.float32),
+        "observation/image": np.full((8, 8, 3), int(val * 10) % 256, dtype=np.uint8),
+        "observation/wrist_image": np.zeros((8, 8, 3), dtype=np.uint8),
+        "prompt": f"obs_{val}",
+    }
+
+
+class BatchedServerTests(unittest.TestCase):
+    def test_compiled_buckets_and_select_bucket(self):
+        self.assertEqual(batched_server.compiled_buckets(1), [1])
+        self.assertEqual(batched_server.compiled_buckets(3), [1, 3])
+        self.assertEqual(batched_server.compiled_buckets(4), [1, 4])
+        self.assertEqual(batched_server.compiled_buckets(8), [1, 4, 8])
+        self.assertEqual(batched_server.select_bucket(1, [1, 4, 8]), 1)
+        self.assertEqual(batched_server.select_bucket(2, [1, 4, 8]), 4)
+        self.assertEqual(batched_server.select_bucket(5, [1, 4, 8]), 8)
+        with self.assertRaises(ValueError):
+            batched_server.select_bucket(9, [1, 4, 8])
+
+    def test_batched_runner_matches_sequential_rng_outputs_and_pads_to_bucket(self):
+        seq_policy = _make_fake_policy(seed=42)
+        bat_policy = _make_fake_policy(seed=42)
+        seq_runner = batched_server.BatchedPolicyRunner(seq_policy, max_batch_size=1)
+        bat_runner = batched_server.BatchedPolicyRunner(bat_policy, max_batch_size=4)
+
+        obs_pair = [_sample_obs(1.0), _sample_obs(2.5)]
+        seq_outputs = [seq_runner.infer_batch([obs])[0] for obs in obs_pair]
+        bat_outputs = bat_runner.infer_batch(obs_pair)
+
+        self.assertEqual(len(bat_outputs), 2)
+        for seq_out, bat_out in zip(seq_outputs, bat_outputs):
+            max_diff = float(np.max(np.abs(seq_out["actions"] - bat_out["actions"])))
+            self.assertEqual(max_diff, 0.0)
+            self.assertEqual(bat_out["server_timing"]["batch_size"], 2)
+            self.assertEqual(bat_out["server_timing"]["padded_batch_size"], 4)
+            self.assertIn("infer_ms", bat_out["server_timing"])
+
+    def test_live_dynamic_batch_server_coalesces_concurrent_requests(self):
+        policy = _make_fake_policy(seed=7)
+        runner = batched_server.BatchedPolicyRunner(policy, max_batch_size=4)
+        runner.warmup(_sample_obs(0.5))
+
+        # Add a tiny deterministic sleep in infer_batch so concurrent requests queue together reliably.
+        orig_infer = runner.infer_batch
+
+        def delayed_infer(obs_list):
+            time.sleep(0.03)
+            return orig_infer(obs_list)
+
+        runner.infer_batch = delayed_infer
+        server = batched_server.DynamicBatchPolicyServer(
+            policy,
+            host="127.0.0.1",
+            port=0,
+            metadata={"pipeline": {"checkpoint_step": 29999}},
+            max_batch_size=4,
+            batch_timeout_ms=50.0,
+            runner=runner,
+        )
+
+        ready = threading.Event()
+        port_holder = {}
+        loop_holder = {}
+        stop_event = {}
+
+        async def serve_until_stopped():
+            import websockets.asyncio.server as _ws_server
+
+            server._queue = asyncio.Queue()
+            server._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            batch_task = asyncio.create_task(server._batch_loop())
+            stopper = asyncio.Event()
+            stop_event["event"] = stopper
+            loop_holder["loop"] = asyncio.get_running_loop()
+            try:
+                async with _ws_server.serve(
+                    server._handler,
+                    "127.0.0.1",
+                    0,
+                    compression=None,
+                    max_size=None,
+                    process_request=batched_server._health_check,
+                ) as ws_srv:
+                    port_holder["port"] = ws_srv.sockets[0].getsockname()[1]
+                    ready.set()
+                    await stopper.wait()
+            finally:
+                batch_task.cancel()
+                try:
+                    await batch_task
+                except asyncio.CancelledError:
+                    pass
+                server._executor.shutdown(wait=False)
+
+        thread = threading.Thread(target=lambda: asyncio.run(serve_until_stopped()), daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(timeout=5.0))
+        port = port_holder["port"]
+
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read().decode("utf-8"), "OK\n")
+
+            clients = [WebsocketClientPolicy("127.0.0.1", port) for _ in range(4)]
+            try:
+                def call_one(idx):
+                    return clients[idx].infer(_sample_obs(float(idx + 1)))
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(call_one, range(4)))
+            finally:
+                for client in clients:
+                    if hasattr(client, "_ws") and client._ws is not None:
+                        client._ws.close()
+
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(np.asarray(res["actions"]).shape == (10, 7) for res in results))
+            self.assertTrue(any(res["server_timing"]["batch_size"] > 1 for res in results))
+            self.assertEqual(results[0]["actions"].dtype, msgpack_numpy.unpackb(msgpack_numpy.packb(results[0]["actions"])).dtype)
+        finally:
+            loop_holder["loop"].call_soon_threadsafe(stop_event["event"].set)
+            thread.join(timeout=5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

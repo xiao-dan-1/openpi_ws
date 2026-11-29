@@ -163,17 +163,38 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="Listen address (default: 0.0.0.0)")
     parser.add_argument("--skip-warmup", action="store_true",
                         help="Skip dummy warmup inference before opening the WebSocket server")
+    parser.add_argument("--max-batch-size", type=int, default=1,
+                        help="Enable dynamic micro-batching when > 1 (default: 1, upstream server)")
+    parser.add_argument("--batch-timeout-ms", type=float, default=10.0,
+                        help="Maximum wait window (ms) to coalesce concurrent requests when --max-batch-size > 1")
+    parser.add_argument("--compile-cache-dir", type=Path,
+                        help="Persistent JAX/XLA compilation cache directory (default: ~/.cache/jax)")
+    parser.add_argument("--no-compile-cache", action="store_true",
+                        help="Disable persistent JAX/XLA compilation cache")
     parser.add_argument("--output", type=Path, help="Optionally save the service record; otherwise print it only")
     add_memory_argument(parser)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
+    if args.max_batch_size < 1 or args.batch_timeout_ms < 0:
+        parser.error("--max-batch-size must be >= 1 and --batch-timeout-ms must be >= 0")
     if "," in args.gpu:
         parser.error("Policy inference requires one GPU")
     # Match Q5 training's exact revision whitelist, including shallow checkouts.
     runtime.verify_upstream_revision(WORKSPACE / "openpi", verify_ancestry=args.policy_config != "pi05_q5")
     runtime.prepare_environment(WORKSPACE, cpu=False, gpu=args.gpu)
     configure_memory_fraction(args.memory_fraction)
+    compile_cache_dir = None
+    if not args.no_compile_cache:
+        cache_path = (args.compile_cache_dir or (Path.home() / ".cache/jax")).expanduser().resolve()
+        cache_path.mkdir(parents=True, exist_ok=True)
+        compile_cache_dir = str(cache_path)
+        if args.compile_cache_dir is not None:
+            import os
+            os.environ["JAX_COMPILATION_CACHE_DIR"] = compile_cache_dir
+        else:
+            import os
+            os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", compile_cache_dir)
     # Resolve both upstream packages from this checkout, even after moving the workspace.
     sys.path[:0] = [
         str(WORKSPACE / "openpi/src"),
@@ -192,6 +213,8 @@ def main():
         require(stats_sha == original["norm_stats_sha256"], "Checkpoint statistics differ from the training record")
     logging.basicConfig(level=logging.INFO, force=True)
     import jax
+    if compile_cache_dir is not None and hasattr(jax, "config"):
+        jax.config.update("jax_compilation_cache_dir", compile_cache_dir)
     from openpi.policies.policy_config import create_trained_policy
     from openpi.serving.websocket_policy_server import WebsocketPolicyServer
 
@@ -202,10 +225,21 @@ def main():
     logging.info("Loading policy (%s) from %s with checkpoint-owned statistics", label, checkpoint)
     policy = create_trained_policy(config, checkpoint)
     warmup_seconds = None
+    warmup_buckets = None
+    runner = None
+    if args.max_batch_size > 1:
+        from pipeline.inference.batched_server import BatchedPolicyRunner, DynamicBatchPolicyServer
+        runner = BatchedPolicyRunner(policy, max_batch_size=args.max_batch_size)
     if not args.skip_warmup:
         logging.info("Running dummy warmup inference for %s...", label)
-        warmup_seconds = warmup_policy(policy, args.policy_config)
-        logging.info("Warmup inference completed in %.3fs", warmup_seconds)
+        if runner is not None:
+            started_warmup = time.monotonic()
+            warmup_buckets = runner.warmup(make_warmup_observation(args.policy_config))
+            warmup_seconds = round(time.monotonic() - started_warmup, 3)
+            logging.info("Batched warmup completed in %.3fs: %s", warmup_seconds, warmup_buckets)
+        else:
+            warmup_seconds = warmup_policy(policy, args.policy_config)
+            logging.info("Warmup inference completed in %.3fs", warmup_seconds)
     metadata = dict(policy.metadata)
     if original is not None:
         metadata["pipeline"] = {
@@ -222,11 +256,24 @@ def main():
         if variant is not None:
             pipeline_meta["variant"] = variant
         metadata["pipeline"] = pipeline_meta
-    emit_report({"config": args.policy_config, "checkpoint": str(checkpoint), "gpu": args.gpu,
-                 "host": args.host, "port": args.port, "warmup_seconds": warmup_seconds,
-                 "metadata": metadata}, args.output)
-    logging.info("Policy loaded; starting WebSocket server at %s:%s", args.host, args.port)
-    WebsocketPolicyServer(policy, host=args.host, port=args.port, metadata=metadata).serve_forever()
+    report = {
+        "config": args.policy_config, "checkpoint": str(checkpoint), "gpu": args.gpu,
+        "host": args.host, "port": args.port, "warmup_seconds": warmup_seconds,
+        "max_batch_size": args.max_batch_size, "batch_timeout_ms": args.batch_timeout_ms,
+        "compile_cache_dir": compile_cache_dir, "metadata": metadata,
+    }
+    if warmup_buckets is not None:
+        report["warmup_buckets"] = warmup_buckets
+    emit_report(report, args.output)
+    logging.info("Policy loaded; starting WebSocket server at %s:%s (max_batch_size=%d)",
+                 args.host, args.port, args.max_batch_size)
+    if runner is not None:
+        DynamicBatchPolicyServer(
+            policy, host=args.host, port=args.port, metadata=metadata,
+            max_batch_size=args.max_batch_size, batch_timeout_ms=args.batch_timeout_ms, runner=runner,
+        ).serve_forever()
+    else:
+        WebsocketPolicyServer(policy, host=args.host, port=args.port, metadata=metadata).serve_forever()
 
 
 if __name__ == "__main__":
