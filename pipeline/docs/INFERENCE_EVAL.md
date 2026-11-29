@@ -89,7 +89,7 @@ python3 -B -u -m pipeline.eval.check_simulation
 
 预期 `PASS`。一个真实任务完成 reset、加载首个初始状态并执行十个稳定动作，两路图像为非均匀的 `uint8 (256, 256, 3)`，机器人状态为有限数值的 `(8,)`。这一步可以独立于策略服务执行。
 
-如需容器运行，给任一 eval 入口加 `--docker`，默认使用 `libero:latest` 和 EGL。`--image <镜像>` 可显式选择 Docker 镜像，`--render-backend osmesa` 可在容器中使用 CPU 渲染。
+仿真统一使用工作区独立的 `tools/libero-env`（Python 3.8）运行，建议在具备 NVIDIA 驱动的机器上显式传 `--render-backend egl` 以使用 GPU 硬件渲染。推理侧推荐配合 `--max-batch-size 4 --batch-timeout-ms 5 --fast-prefix` 与 `~/.cache/jax` 持久 XLA 缓存以获得更高吞吐。
 
 ## 4. 连接策略服务运行 LIBERO 仿真评估
 

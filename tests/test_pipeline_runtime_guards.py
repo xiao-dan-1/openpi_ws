@@ -11,7 +11,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 from pipeline.common import config as common_config
-from pipeline.inference import local_docker_serve, policy_rpc
 from pipeline.train import run as train
 
 
@@ -43,83 +42,6 @@ class RuntimeFixture(unittest.TestCase):
 
     def patch(self, target, name, **kwargs):
         return self.stack.enter_context(patch.object(target, name, **kwargs))
-
-
-class LocalInferenceManifestTest(RuntimeFixture):
-    def setUp(self):
-        super().setUp()
-        self.digest = "7e19abf21b2f8837e1e27c468f4021efe359e38a9f6158acb83b6f978dad6b5a"
-        self.checkpoint = self.config.checkpoint_dir / "999"
-        self.stats = self.checkpoint / "assets/libero/norm_stats.json"
-        self.stats.parent.mkdir(parents=True)
-        self.stats.write_text("checkpoint-owned statistics")
-        (self.checkpoint / "_CHECKPOINT_METADATA").write_text('{"commit_timestamp_nsecs":1}')
-        self.create_policy = Mock()
-        self.server = Mock()
-        self.ts_utils = SimpleNamespace(get_ts_context=Mock())
-        self.orbax = SimpleNamespace(PyTreeCheckpointer=Mock())
-        self.stack.enter_context(patch.dict(sys.modules, {
-            "jax": self.jax, "orbax": SimpleNamespace(checkpoint=self.orbax),
-            "orbax.checkpoint": self.orbax,
-            "orbax.checkpoint._src.serialization": SimpleNamespace(tensorstore_utils=self.ts_utils),
-            "openpi.policies.policy_config": SimpleNamespace(create_trained_policy=self.create_policy),
-            "openpi.serving.websocket_policy_server": SimpleNamespace(WebsocketPolicyServer=self.server),
-        }))
-        self.patch(sys, "argv", new=["local_docker_serve", "--exp-name", "demo"])
-        self.patch(local_docker_serve, "WORKSPACE", new=self.root)
-        self.patch(local_docker_serve, "prepare_environment")
-        self.patch(local_docker_serve, "require_assets")
-        self.patch(local_docker_serve, "build_config", return_value=self.config)
-        self.patch(local_docker_serve, "emit_report")
-        # Simulate the already-validated checkpoint asset; describe still hashes
-        # workspace files normally, so differing/missing workspace stats matter.
-        self.patch(local_docker_serve, "hashlib", new=SimpleNamespace(
-            sha256=Mock(return_value=SimpleNamespace(hexdigest=lambda: self.digest))))
-        self.stack.enter_context(patch.dict("os.environ"))
-
-    def training_record(self):
-        record = common_config.describe(self.config, "smoke")
-        record.update(norm_stats_sha256=self.digest, batch_size=1, workers=4,
-                      steps=120, learning_rate={"peak_lr": 1e-5}, extra_evidence={"preserve": True})
-        return record
-
-    def test_existing_training_record_is_preserved_byte_for_byte(self):
-        original = json.dumps(self.training_record(), indent=4).encode() + b"\n"
-        self.manifest.write_bytes(original)
-        local_docker_serve.main()
-        self.assertEqual(self.manifest.read_bytes(), original)
-        self.create_policy.assert_called_once_with(self.config, self.checkpoint)
-        self.server.return_value.serve_forever.assert_called_once()
-
-    def test_incompatible_records_fail_before_loading_and_remain_unchanged(self):
-        for field, value in [("model", {"pi05": False}), ("norm_stats_sha256", "different"),
-                             ("upstream_commit_expected", "unknown")]:
-            with self.subTest(field=field):
-                record = self.training_record()
-                record[field] = value
-                original = json.dumps(record).encode()
-                self.manifest.write_bytes(original)
-                with self.assertRaisesRegex(ValueError, field):
-                    local_docker_serve.main()
-                self.assertEqual(self.manifest.read_bytes(), original)
-                self.create_policy.assert_not_called()
-                self.server.assert_not_called()
-
-    def test_import_manifest_uses_checkpoint_stats_and_passes_client_verification(self):
-        workspace_stats = self.config.assets_dirs / "libero/norm_stats.json"
-        for has_workspace_stats in [False, True]:
-            with self.subTest(has_workspace_stats=has_workspace_stats):
-                if has_workspace_stats:
-                    workspace_stats.parent.mkdir(parents=True)
-                    workspace_stats.write_text("different workspace statistics")
-                local_docker_serve.main()
-                record = json.loads(self.manifest.read_text())
-                self.assertEqual(record["norm_stats_sha256"], self.digest)
-                self.assertEqual(record["stats_path"], str(self.stats))
-                metadata = self.server.call_args.kwargs["metadata"]
-                identity = policy_rpc.verify_server_metadata(metadata, "demo", 999, workspace=self.root)
-                self.assertEqual(identity["norm_stats_sha256"], self.digest)
-                self.manifest.unlink()
 
 
 class TrainingResumeTest(RuntimeFixture):

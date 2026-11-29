@@ -23,10 +23,7 @@ def main():
     args = parser.parse_args()
     if args.task_id < 0:
         parser.error("task-id must be non-negative")
-    docker_args = ["--suite", args.suite, "--task-id", str(args.task_id), "--seed", str(args.seed)]
-    if dispatch_simulation(parser, args, module="pipeline.eval.check_simulation", workspace=WORKSPACE,
-                           docker_args=docker_args):
-        return
+    dispatch_simulation(parser, args, module="pipeline.eval.check_simulation", workspace=WORKSPACE)
     prepare_simulation(args.render_backend)
     logging.basicConfig(level=logging.INFO, force=True)
     output = args.output_dir.resolve() if args.output_dir is not None else None

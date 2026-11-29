@@ -26,7 +26,7 @@ class PipelineEntrypointsTest(unittest.TestCase):
         # without importing JAX, torch, OpenPI, or LIBERO at module import time.
         modules = [
             "pipeline.train.run", "pipeline.train.benchmark_batch",
-            "pipeline.inference.serve_policy", "pipeline.inference.local_docker_serve",
+            "pipeline.inference.serve_policy",
             "pipeline.inference.check_policy", "pipeline.inference.benchmark_policy",
             "pipeline.eval.eval_libero", "pipeline.eval.eval_worker", "pipeline.eval.benchmark_l1",
             "pipeline.eval.check_simulation", "pipeline.data.compute_norm_stats",
@@ -71,7 +71,6 @@ class PipelineEntrypointsTest(unittest.TestCase):
             ("pipeline.q5.benchmark_fsdp", ["--gpus", "0", "--fsdp-devices", "1", "--timing-mode", "unknown"]),
             ("pipeline.inference.serve_policy", ["--gpu", "0", "--policy.config", "unknown", "--policy.dir", "checkpoints/demo"]),
             ("pipeline.inference.serve_policy", ["--gpu", "0", "--policy.config", "pi05_libero", "--policy.dir", "checkpoints/demo", "--max-batch-size", "0"]),
-            ("pipeline.inference.local_docker_serve", ["--memory-fraction", "1"]),
             ("pipeline.inference.benchmark_policy", ["--port", "0"]),
             ("pipeline.inference.benchmark_policy", ["--concurrency", "0"]),
             ("pipeline.eval.eval_libero", ["--host", "127.0.0.1", "--port", "8000", "--trials", "0"]),

@@ -1,4 +1,4 @@
-"""Unit tests for local and Docker LIBERO simulation entrypoints."""
+"""Unit tests for native LIBERO simulation entrypoints."""
 import contextlib
 import io
 import json
@@ -13,140 +13,27 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from pipeline.eval import check_simulation, docker_runtime, eval_libero, runtime
-
-
-class DockerRuntimeTests(unittest.TestCase):
-    def test_build_docker_command_egl_and_output_mapping(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            ws = root / "ws"
-            ws.mkdir()
-            output_dir = root / "reports/eval_run_1"
-            cmd = docker_runtime.build_docker_command(
-                module="pipeline.eval.eval_libero",
-                inner_args=["--host", "10.110.230.112", "--port", "8000", "--trials", "1"],
-                workspace=ws,
-                image="libero:latest",
-                render_backend="egl",
-                host="10.110.230.112",
-                output_dir=output_dir,
-            )
-            self.assertEqual(cmd[:5], ["docker", "run", "--rm", "--network", "host"])
-            self.assertIn("--gpus", cmd)
-            self.assertIn("all", cmd)
-            self.assertIn(f"{ws}:/workspace:ro", cmd)
-            self.assertIn(f"{output_dir.parent}:/output_parent", cmd)
-            self.assertIn("MUJOCO_GL=egl", cmd)
-            self.assertIn("PYOPENGL_PLATFORM=egl", cmd)
-            self.assertTrue(any(item.startswith("NO_PROXY=") and "10.110.230.112" in item for item in cmd))
-            self.assertIn("libero:latest", cmd)
-            shell_cmd = cmd[-1]
-            self.assertIn("source /.venv/bin/activate && python -B -u -m pipeline.eval.eval_libero", shell_cmd)
-            self.assertIn("--output-dir /output_parent/eval_run_1", shell_cmd)
-            self.assertIn("chown -R", shell_cmd)
-            self.assertNotIn("-u", cmd)
-            self.assertTrue(output_dir.parent.is_dir())
-            self.assertFalse(output_dir.exists())
-
-    def test_build_docker_command_osmesa_omits_gpu_and_rejects_existing_output(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            cmd = docker_runtime.build_docker_command(
-                module="pipeline.eval.check_simulation",
-                inner_args=["--suite", "libero_spatial"],
-                workspace=root,
-                render_backend="osmesa",
-            )
-            self.assertNotIn("--gpus", cmd)
-            self.assertIn("CUDA_VISIBLE_DEVICES=", cmd)
-            self.assertIn("MUJOCO_GL=osmesa", cmd)
-
-            existing = root / "already_exists"
-            existing.mkdir()
-            with self.assertRaises(FileExistsError):
-                docker_runtime.build_docker_command(
-                    module="pipeline.eval.eval_libero",
-                    inner_args=[],
-                    workspace=root,
-                    output_dir=existing,
-                )
+from pipeline.eval import check_simulation, eval_libero, runtime
 
 
 class EvalEntrypointTests(unittest.TestCase):
-    def test_docker_eval_libero_dispatches_without_exp_name_or_step(self):
-        argv = [
-            "eval_libero",
-            "--docker",
-            "--host", "10.110.230.112",
-            "--port", "28126",
-            "--suite", "libero_spatial",
-            "--task-id", "0",
-        ]
-        with mock.patch.object(sys, "argv", argv), \
-             mock.patch.object(runtime, "in_container", return_value=False), \
-             mock.patch.object(runtime, "run_in_docker", return_value=0) as runner:
-            eval_libero.main()
-        runner.assert_called_once()
-        kwargs = runner.call_args.kwargs
-        self.assertEqual(kwargs["module"], "pipeline.eval.eval_libero")
-        self.assertEqual(kwargs["host"], "10.110.230.112")
-        self.assertEqual(kwargs["render_backend"], "egl")
-        self.assertEqual(kwargs["image"], "libero:latest")
-        self.assertIn("--task-id", kwargs["inner_args"])
-        self.assertIn("0", kwargs["inner_args"])
-        trials_index = kwargs["inner_args"].index("--trials")
-        self.assertEqual(kwargs["inner_args"][trials_index + 1], "50")
-
-    def test_docker_forwards_workers_and_no_videos(self):
-        argv = [
-            "eval_libero",
-            "--docker",
-            "--host", "10.110.230.112",
-            "--port", "28126",
-            "--workers", "4",
-            "--no-videos",
-        ]
-        with mock.patch.object(sys, "argv", argv), \
-             mock.patch.object(runtime, "in_container", return_value=False), \
-             mock.patch.object(runtime, "run_in_docker", return_value=0) as runner:
-            eval_libero.main()
-        inner = runner.call_args.kwargs["inner_args"]
-        workers_index = inner.index("--workers")
-        self.assertEqual(inner[workers_index + 1], "4")
-        self.assertIn("--no-videos", inner)
-
-    def test_check_simulation_selects_docker_for_explicit_image(self):
-        argv = ["check_simulation", "--image", "libero:custom", "--render-backend", "osmesa"]
-        with mock.patch.object(sys, "argv", argv), \
-             mock.patch.object(runtime, "in_container", return_value=False), \
-             mock.patch.object(runtime, "run_in_docker", return_value=0) as runner:
-            check_simulation.main()
-        runner.assert_called_once()
-        kwargs = runner.call_args.kwargs
-        self.assertEqual(kwargs["module"], "pipeline.eval.check_simulation")
-        self.assertEqual(kwargs["image"], "libero:custom")
-        self.assertEqual(kwargs["render_backend"], "osmesa")
-
     def test_check_simulation_uses_local_osmesa_by_default(self):
         class LocalSimulationStarted(Exception):
             pass
 
         with mock.patch.object(sys, "argv", ["check_simulation"]), \
-             mock.patch.object(runtime, "in_container", return_value=False), \
-             mock.patch.object(runtime, "run_in_docker") as docker, \
              mock.patch.object(runtime, "_ensure_local_runtime") as local, \
              mock.patch.object(check_simulation, "prepare_simulation", side_effect=LocalSimulationStarted) as prepare, \
              self.assertRaises(LocalSimulationStarted):
             check_simulation.main()
-        docker.assert_not_called()
         self.assertEqual(local.call_args.args[1:],
                          ("pipeline.eval.check_simulation", check_simulation.WORKSPACE, "osmesa"))
         prepare.assert_called_once_with("osmesa")
 
-    def test_legacy_exp_name_and_step_rejected(self):
+    def test_legacy_and_docker_arguments_rejected(self):
         for bad in [["--exp-name", "demo", "--step", "119"], ["--port", "0"], ["--trials", "0"], ["--task-id", "-1"],
-                    ["--task-id", "10"], ["--workers", "0"], ["--shard-trials", "0"], ["--resume"]]:
+                    ["--task-id", "10"], ["--workers", "0"], ["--shard-trials", "0"], ["--resume"],
+                    ["--docker"], ["--image", "libero:latest"]]:
             with self.subTest(bad=bad), \
                  mock.patch.object(sys, "argv", ["eval_libero", *bad]), \
                  mock.patch.object(eval_libero, "dispatch_simulation") as dispatch, \
@@ -155,7 +42,7 @@ class EvalEntrypointTests(unittest.TestCase):
                 eval_libero.main()
             dispatch.assert_not_called()
 
-    def test_in_container_single_task_eval_records_server_metadata_without_runs_dir(self):
+    def test_single_task_eval_records_server_metadata_without_runs_dir(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             suite_obj = SimpleNamespace(
@@ -182,14 +69,13 @@ class EvalEntrypointTests(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv), \
                  contextlib.redirect_stdout(console), \
                  mock.patch.object(eval_libero, "WORKSPACE", root), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
                  mock.patch.object(runtime, "_ensure_local_runtime") as local, \
                  mock.patch.object(eval_libero, "prepare_simulation"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value=server_meta), \
                  mock.patch("importlib.util.spec_from_file_location", return_value=spec), \
                  mock.patch("importlib.util.module_from_spec", return_value=official):
                 eval_libero.main()
-            local.assert_not_called()
+            local.assert_called_once()
             report = json.loads(console.getvalue())
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["host"], "10.110.230.112")
@@ -260,7 +146,7 @@ class EvalEntrypointTests(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv), \
                  contextlib.redirect_stdout(console), \
                  mock.patch.object(eval_libero, "WORKSPACE", root), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
                  mock.patch.object(eval_libero, "prepare_simulation"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
                  mock.patch("importlib.util.spec_from_file_location", return_value=spec), \
@@ -374,7 +260,7 @@ class EvalEntrypointTests(unittest.TestCase):
                 console = io.StringIO()
                 with mock.patch.object(sys, "argv", argv), \
                      contextlib.redirect_stdout(console), \
-                     mock.patch.object(runtime, "in_container", return_value=True), \
+                     mock.patch.object(runtime, "_ensure_local_runtime"), \
                      mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"variant": "official"}}), \
                      mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
                     eval_libero.main()
@@ -416,7 +302,7 @@ class EvalEntrypointTests(unittest.TestCase):
                     "--no-videos", "--output-dir", str(output)]
             with mock.patch.object(sys, "argv", argv), \
                  contextlib.redirect_stdout(io.StringIO()), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
                  mock.patch.object(eval_libero.subprocess, "Popen",
                                    side_effect=self._fake_worker_popen(seen_envs, seen_cmds, fail_shard_id="task_03_trials_00_00")), \
@@ -438,7 +324,7 @@ class EvalEntrypointTests(unittest.TestCase):
             ]
             with mock.patch.object(sys, "argv", argv), \
                  contextlib.redirect_stdout(io.StringIO()), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
                  mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
                 eval_libero.main()
@@ -456,7 +342,7 @@ class EvalEntrypointTests(unittest.TestCase):
             console = io.StringIO()
             with mock.patch.object(sys, "argv", [*argv, "--resume"]), \
                  contextlib.redirect_stdout(console), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
                  mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
                 eval_libero.main()
@@ -468,23 +354,6 @@ class EvalEntrypointTests(unittest.TestCase):
             self.assertEqual(resumed["shards_summary"]["executed"], 1)
             self.assertEqual(resumed["episodes_completed"], 4)
             self.assertEqual(resumed["rpc_timing"]["requests"], 4)
-
-    def test_docker_resume_allows_existing_output_dir(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            ws = root / "ws"
-            ws.mkdir()
-            existing_out = root / "eval_resume"
-            existing_out.mkdir()
-            cmd = docker_runtime.build_docker_command(
-                module="pipeline.eval.eval_libero",
-                inner_args=["--host", "127.0.0.1", "--port", "8000", "--resume"],
-                workspace=ws,
-                output_dir=existing_out,
-                allow_existing_output=True,
-            )
-            self.assertIn(f"{existing_out.parent}:/output_parent", cmd)
-            self.assertIn("--resume", cmd[-1])
 
     def test_reconnecting_timed_client_retries_and_fails_fast(self):
         from pipeline.eval import eval_worker
@@ -566,7 +435,7 @@ class EvalEntrypointTests(unittest.TestCase):
                 "--trials", "1", "--resume", "--no-videos", "--output-dir", str(output),
             ]
             with mock.patch.object(sys, "argv", argv), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={}), \
                  self.assertRaisesRegex(ValueError, "Resume server metadata differs"):
                 eval_libero.main()
@@ -604,7 +473,7 @@ class EvalEntrypointTests(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv), \
                  contextlib.redirect_stdout(console), \
                  mock.patch.object(eval_libero, "WORKSPACE", root), \
-                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
                  mock.patch.object(eval_libero, "prepare_simulation"), \
                  mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
                  mock.patch("importlib.util.spec_from_file_location", return_value=spec), \

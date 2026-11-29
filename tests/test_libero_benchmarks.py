@@ -223,7 +223,7 @@ class BenchmarkL1Tests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 benchmark_l1.main([
                     "--host", "10.110.230.112", "--port", "8000",
-                    "--workers", "4", "--no-videos", "--docker", "--render-backend", "egl",
+                    "--workers", "4", "--no-videos", "--render-backend", "egl",
                     "--label", "egl_w4", "--compare", str(baseline_path),
                     "--output-dir", str(out_dir),
                 ])
@@ -231,7 +231,6 @@ class BenchmarkL1Tests(unittest.TestCase):
             self.assertEqual(len(seen_cmds), 2)
             self.assertIn("--workers", seen_cmds[0])
             self.assertEqual(seen_cmds[1][seen_cmds[1].index("--workers") + 1], "2")
-            self.assertIn("--docker", seen_cmds[0])
             self.assertIn("--no-videos", seen_cmds[0])
 
             report = json.loads((out_dir / "l1_report.json").read_text(encoding="utf-8"))

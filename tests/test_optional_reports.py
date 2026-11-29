@@ -177,7 +177,6 @@ class SimulationReportTests(unittest.TestCase):
                 console = io.StringIO()
                 with mock.patch.object(sys, "argv", argv), mock.patch.dict(sys.modules), \
                      contextlib.redirect_stdout(console), mock.patch.object(check_simulation, "WORKSPACE", root), \
-                     mock.patch.object(runtime, "in_container", return_value=False), \
                      mock.patch.object(runtime, "_ensure_local_runtime"), \
                      mock.patch.object(check_simulation, "prepare_simulation"), \
                      mock.patch("importlib.util.spec_from_file_location", return_value=spec), \
@@ -222,7 +221,6 @@ class EvaluationArtifactTests(unittest.TestCase):
                 console = io.StringIO()
                 with mock.patch.object(sys, "argv", argv), mock.patch.dict(sys.modules), \
                      contextlib.redirect_stdout(console), \
-                     mock.patch.object(runtime, "in_container", return_value=False), \
                      mock.patch.object(runtime, "_ensure_local_runtime"), \
                      mock.patch.object(eval_libero, "prepare_simulation"), \
                      mock.patch.object(eval_libero, "read_server_metadata", return_value={"fixture": True}), \

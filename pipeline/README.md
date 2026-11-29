@@ -18,7 +18,7 @@
 
 诊断、推理检查与评估默认在终端显示结果，只有显式指定输出路径才持久保存报告：Q5 check_config/evaluate_validation、LIBERO check_policy 和两种策略服务使用 --output <JSON文件>；check_model、check_simulation、eval_libero、check_policy_transport 和 benchmark_batch 使用 --output-dir <新目录>。仿真图片、评估视频、batch 子进程日志也只在指定目录时保留。通信测试和 batch 测试需要的中间文件使用系统临时目录并在退出时清理，默认仍会打印最终指标及失败日志摘要。
 
-数据集、归一化统计及其来源记录、训练/恢复配置和检查点是后续程序使用的产物，仍按原流程保存。local_docker_serve 重建的 config.json 供客户端核验服务身份使用，也仍保留；可选的是额外服务报告。
+数据集、归一化统计及其来源记录、训练/恢复配置和检查点是后续程序使用的产物，仍按原流程保存，可选的是额外服务报告。
 
 将完整 pipeline 文件夹放在工作区下，与 openpi、datasets 和 openpi_cache 并列。所有 Python 命令在工作区根目录使用 `python -m pipeline.…` 执行，选择训练或仿真对应的解释器。公共配置从包所在位置解析工作区，不依赖当前终端路径，也不依赖 Windows/WSL/服务器的固定用户名。
 
@@ -26,10 +26,10 @@
 |---|---|---|
 | `train/` | 训练、恢复与 batch 容量测试 | `pipeline.train.run`、`pipeline.train.benchmark_batch` |
 | `q5/` | Q5 38维配置、单/双卡训练、恢复与验证集推理 | `pipeline.q5.train`、`pipeline.q5.check_config`、`pipeline.q5.benchmark_fsdp`、`pipeline.q5.evaluate_validation` |
-| `inference/` | 策略服务、客户端通信与推理检查 | `pipeline.inference.serve_policy`、`pipeline.inference.local_docker_serve`、`pipeline.inference.check_policy` |
-| `eval/` | LIBERO 本地仿真检查与评估（Python 3.8，可选 Docker） | `pipeline.eval.check_simulation`、`pipeline.eval.eval_libero` |
+| `inference/` | 策略服务、客户端通信、推理检查与 L0 压测 | `pipeline.inference.serve_policy`、`pipeline.inference.check_policy`、`pipeline.inference.benchmark_policy` |
+| `eval/` | LIBERO 原生仿真检查、并行评估与 L1 基准（Python 3.8） | `pipeline.eval.check_simulation`、`pipeline.eval.eval_libero`、`pipeline.eval.benchmark_l1` |
 | `data/` | 归一化统计与训练输入检查 | `pipeline.data.compute_norm_stats`、`pipeline.data.check_config` |
-| `common/` | 共享配置、运行环境、资产与数据校验 | `config.py`、`runtime.py`、`validation.py`、`qc.py`、`tokenization.py` |
+| `common/` | 共享配置、运行环境、资产与数据校验 | `config.py`、`runtime.py`、`metrics.py`、`validation.py`、`qc.py`、`tokenization.py` |
 | `ops/` | GPU 监控与部署说明 | [部署说明](ops/README.md) |
 | `docs/` | 操作说明、历史验证与归档 | [重构与迁移](docs/REFACTOR.md)、`validation/`、`archive/` |
 
@@ -39,10 +39,9 @@
 `--policy.config <pi05_libero|pi05_q5>` 与 `--policy.dir <权重目录>` 指定配置和检查点路径。
 服务共享官方策略加载和 WebSocket 服务，使用检查点自带统计，不要求本机保留训练数据集或基础权重；
 若工作区 `runs/<config>/<exp_name>/config.json` 存在，会同步校验训练记录并填充客户端身份元数据。
-`--host` 默认 `0.0.0.0`（如需仅限本机监听，可显式指定 `--host 127.0.0.1`）。
+`--host` 默认 `0.0.0.0`（如需仅限本机监听，可显式指定 `--host 127.0.0.1`），支持 `--max-batch-size` 动态合批、`~/.cache/jax` 持久编译缓存与 LIBERO 专用的 `--fast-prefix` 推理加速。
 `check_policy` 同样支持 `--robot q5/libero`；Q5 默认读取验证集 0、2、4 集的首/中/末帧，
 检查服务身份、关节顺序、绝对动作语义及 `(10, 38)` 有限输出。省略 `--robot` 保留 LIBERO 行为。
-`local_docker_serve` 的历史适配目前仍专用于 LIBERO。
 
 LIBERO 仿真环境由 `bash scripts/setup_libero_env.sh` 安装到 `tools/libero-env`。两个 eval 入口默认使用本地环境和 CPU OSMesa 渲染。安装与运行命令见 [推理与评估](docs/INFERENCE_EVAL.md#3-准备本地-libero-仿真环境)。
 

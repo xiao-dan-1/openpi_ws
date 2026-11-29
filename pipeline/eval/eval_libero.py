@@ -116,29 +116,6 @@ class _SingleTaskSuite:
         return getattr(self._suite, name)
 
 
-def _forward_args(args):
-    forwarded = [
-        "--host", args.host,
-        "--port", str(args.port),
-        "--suite", args.suite,
-        "--trials", str(args.trials),
-        "--seed", str(args.seed),
-    ]
-    if args.task_id is not None:
-        forwarded += ["--task-id", str(args.task_id)]
-    if args.workers > 1:
-        forwarded += ["--workers", str(args.workers)]
-    if args.shard_trials is not None:
-        forwarded += ["--shard-trials", str(args.shard_trials)]
-    if args.resume:
-        forwarded.append("--resume")
-    if args.no_videos:
-        forwarded.append("--no-videos")
-    if args.shard_timeout_s != 1800.0:
-        forwarded += ["--shard-timeout-s", str(args.shard_timeout_s)]
-    return forwarded
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="Policy server host (default: 127.0.0.1)")
@@ -176,9 +153,7 @@ def main():
         parser.error("shard-timeout-s must be > 0")
     if args.resume and args.output_dir is None:
         parser.error("--resume requires --output-dir")
-    if dispatch_simulation(parser, args, module="pipeline.eval.eval_libero", workspace=WORKSPACE,
-                           docker_args=_forward_args(args), host=args.host, allow_existing_output=args.resume):
-        return
+    dispatch_simulation(parser, args, module="pipeline.eval.eval_libero", workspace=WORKSPACE)
     with artifact_directory(args.output_dir, exist_ok=args.resume) as output:
         if args.workers > 1 or args.resume:
             run_pooled_evaluation(args, output)

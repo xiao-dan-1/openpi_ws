@@ -52,10 +52,6 @@ def _build_eval_command(args, slice_spec, slice_dir):
         cmd.append("--no-videos")
     if args.render_backend is not None:
         cmd += ["--render-backend", args.render_backend]
-    if args.docker:
-        cmd.append("--docker")
-    if args.image is not None:
-        cmd += ["--image", args.image]
     return cmd
 
 
@@ -156,7 +152,6 @@ def main(argv=None):
             "no_videos": args.no_videos,
             "main_only": args.main_only,
             "render_backend": args.render_backend,
-            "docker": bool(args.docker or args.image is not None),
             "output_dir": str(output) if args.output_dir is not None else None,
             "server_metadata": None,
             "slices": {},
