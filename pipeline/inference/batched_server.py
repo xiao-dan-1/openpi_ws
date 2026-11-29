@@ -135,7 +135,7 @@ class BatchedPolicyRunner:
         gpu_infer_ms = (time.monotonic() - started) * 1000.0
 
         t_post0 = time.monotonic()
-        host_actions = np.asarray(batched_actions[:k])
+        host_actions = np.asarray(batched_actions)[:k]
         outputs = [None] * total
         for pos, orig_idx in enumerate(valid_indices):
             try:
