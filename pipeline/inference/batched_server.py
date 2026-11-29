@@ -183,6 +183,21 @@ class BatchedPolicyRunner:
             if actions.size == 0 or not bool(np.all(np.isfinite(actions))):
                 raise ValueError(f"Warmup bucket={bucket} returned empty or non-finite actions")
             timings[str(bucket)] = round(time.monotonic() - started, 3)
+
+        model = getattr(self._policy, "_model", None)
+        rng = getattr(self._policy, "_rng", None)
+        if model is not None and rng is not None:
+            action_horizon = int(model.action_horizon)
+            action_dim = int(model.action_dim)
+            bucket_set = set(self.buckets)
+            noise_sampler = _get_noise_sampler()
+            for k in range(1, self.max_batch_size + 1):
+                if k in bucket_set:
+                    continue
+                bucket = select_bucket(k, self.buckets)
+                _, _, batched_noise = noise_sampler(rng, k, bucket, action_horizon, action_dim)
+                if hasattr(batched_noise, "block_until_ready"):
+                    batched_noise.block_until_ready()
         return timings
 
 

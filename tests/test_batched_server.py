@@ -307,6 +307,23 @@ class BatchedServerTests(unittest.TestCase):
             loop_holder["loop"].call_soon_threadsafe(stop_event["event"].set)
             thread.join(timeout=5.0)
 
+    def test_warmup_precompiles_non_bucket_noise_sampler(self):
+        batched_server._NOISE_SAMPLER_CACHE.clear()
+        policy = _make_fake_policy(seed=3)
+        runner = batched_server.BatchedPolicyRunner(policy, max_batch_size=4)
+        timings = runner.warmup(_sample_obs(0.5))
+        self.assertEqual(set(timings.keys()), {"1", "2", "4"})
+
+        sampler = batched_server._get_noise_sampler()
+        cache_after_warmup = sampler._cache_size()
+        self.assertEqual(cache_after_warmup, 4)
+
+        out = runner.infer_batch([_sample_obs(0.1), _sample_obs(0.2), _sample_obs(0.3)])
+        self.assertEqual(len(out), 3)
+        self.assertEqual(out[0]["server_timing"]["batch_size"], 3)
+        self.assertEqual(out[0]["server_timing"]["padded_batch_size"], 4)
+        self.assertEqual(sampler._cache_size(), cache_after_warmup)
+
 
 if __name__ == "__main__":
     unittest.main()
