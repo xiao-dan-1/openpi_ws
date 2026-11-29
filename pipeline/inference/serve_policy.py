@@ -173,6 +173,10 @@ def main():
                         help="Persistent JAX/XLA compilation cache directory (default: ~/.cache/jax)")
     parser.add_argument("--no-compile-cache", action="store_true",
                         help="Disable persistent JAX/XLA compilation cache")
+    parser.add_argument("--fast-prefix", action="store_true",
+                        help="Enable fast prefix inference for pi05_libero (2 cameras, compact max_token_len, fused norm)")
+    parser.add_argument("--fast-max-token-len", type=int, default=48,
+                        help="Inference max_token_len when --fast-prefix is enabled (default: 48)")
     parser.add_argument("--output", type=Path, help="Optionally save the service record; otherwise print it only")
     add_memory_argument(parser)
     args = parser.parse_args()
@@ -180,6 +184,10 @@ def main():
         parser.error("port must be 1..65535")
     if args.max_batch_size < 1 or args.batch_timeout_ms < 0 or args.max_queue_size < 1:
         parser.error("--max-batch-size must be >= 1, --batch-timeout-ms >= 0, and --max-queue-size >= 1")
+    if args.fast_prefix and args.policy_config != "pi05_libero":
+        parser.error("--fast-prefix is only supported for pi05_libero")
+    if not 32 <= args.fast_max_token_len <= 200:
+        parser.error("--fast-max-token-len must be in 32..200")
     if "," in args.gpu:
         parser.error("Policy inference requires one GPU")
     # Match Q5 training's exact revision whitelist, including shallow checkouts.
@@ -226,6 +234,11 @@ def main():
     label = f"{args.policy_config}/{variant}" if variant is not None else args.policy_config
     logging.info("Loading policy (%s) from %s with checkpoint-owned statistics", label, checkpoint)
     policy = create_trained_policy(config, checkpoint)
+    fast_prefix_info = None
+    if args.fast_prefix:
+        from pipeline.inference.fast_prefix import apply_fast_prefix
+        fast_prefix_info = apply_fast_prefix(policy, max_token_len=args.fast_max_token_len)
+        logging.info("Enabled fast-prefix inference: %s", fast_prefix_info)
     warmup_seconds = None
     warmup_buckets = None
     runner = None
@@ -258,6 +271,8 @@ def main():
         if variant is not None:
             pipeline_meta["variant"] = variant
         metadata["pipeline"] = pipeline_meta
+    if fast_prefix_info is not None:
+        metadata["fast_prefix"] = fast_prefix_info
     report = {
         "config": args.policy_config, "checkpoint": str(checkpoint), "gpu": args.gpu,
         "host": args.host, "port": args.port, "warmup_seconds": warmup_seconds,
@@ -265,6 +280,8 @@ def main():
         "max_queue_size": args.max_queue_size,
         "compile_cache_dir": compile_cache_dir, "metadata": metadata,
     }
+    if fast_prefix_info is not None:
+        report["fast_prefix"] = fast_prefix_info
     if warmup_buckets is not None:
         report["warmup_buckets"] = warmup_buckets
     emit_report(report, args.output)

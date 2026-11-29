@@ -241,6 +241,9 @@ class ServePolicyTests(unittest.TestCase):
             ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--port", "0"],
             ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--max-batch-size", "0"],
             ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--batch-timeout-ms", "-1"],
+            ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--max-queue-size", "0"],
+            ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--fast-prefix"],
+            ["--gpu", "0", "--policy.config", "pi05_libero", "--policy.dir", "checkpoints/pi05_libero/demo/15999", "--fast-max-token-len", "16"],
             ["--gpu", "0", "--policy.config", "pi05_q5", "--policy.dir", "checkpoints/pi05_q5/demo/15999", "--memory-fraction", "nan"],
             ["--gpu", "0", "--policy.config", "pi05_q5"],
             ["--gpu", "0", "--policy.dir", "checkpoints/pi05_q5/demo/15999"],
@@ -330,6 +333,28 @@ class ServePolicyTests(unittest.TestCase):
         self.invoke("--no-compile-cache", policy_config="pi05_libero")
         self.assertNotIn("JAX_COMPILATION_CACHE_DIR", os.environ)
         self.assertIsNone(self.report.call_args.args[0]["compile_cache_dir"])
+
+    def test_fast_prefix_applies_to_libero_without_changing_pipeline_identity(self):
+        self.fixture("pi05_libero")
+        expected_identity = {
+            "experiment": "demo", "checkpoint_step": 15999,
+            "upstream_commit": serve_policy.runtime.UPSTREAM_COMMIT,
+            "model": self.record["model"],
+            "norm_stats_sha256": self.record["norm_stats_sha256"],
+        }
+        fast_info = {
+            "enabled": True,
+            "active_cameras": ["base_0_rgb", "left_wrist_0_rgb"],
+            "max_token_len": 48,
+            "fused_image_norm": True,
+        }
+        with mock.patch("pipeline.inference.fast_prefix.apply_fast_prefix", return_value=fast_info) as apply_mock:
+            self.invoke("--fast-prefix", policy_config="pi05_libero")
+        apply_mock.assert_called_once_with(self.policy, max_token_len=48)
+        metadata = self.server.call_args.kwargs["metadata"]
+        self.assertEqual(metadata["pipeline"], expected_identity)
+        self.assertEqual(metadata["fast_prefix"], fast_info)
+        self.assertEqual(self.report.call_args.args[0]["fast_prefix"], fast_info)
 
 
 if __name__ == "__main__":

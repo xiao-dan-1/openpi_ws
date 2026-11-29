@@ -8,6 +8,32 @@ import time
 import traceback
 
 logger = logging.getLogger(__name__)
+_NOISE_SAMPLER_CACHE = {}
+
+
+def _get_noise_sampler():
+    sampler = _NOISE_SAMPLER_CACHE.get("fn")
+    if sampler is not None:
+        return sampler
+    import jax
+    import jax.numpy as jnp
+
+    def _split_and_sample_noise(rng, k, bucket, action_horizon, action_dim):
+        cur = rng
+        keys = []
+        for _ in range(k):
+            cur, sub = jax.random.split(cur)
+            keys.append(sub)
+        stacked_keys = jnp.stack(keys, axis=0)
+        batched = jax.vmap(lambda r: jax.random.normal(r, (action_horizon, action_dim)))(stacked_keys)
+        if bucket > k:
+            pad = jnp.zeros((bucket - k, action_horizon, action_dim), dtype=jnp.float32)
+            batched = jnp.concatenate([batched, pad], axis=0)
+        return cur, keys[-1], batched
+
+    compiled = jax.jit(_split_and_sample_noise, static_argnums=(1, 2, 3, 4))
+    _NOISE_SAMPLER_CACHE["fn"] = compiled
+    return compiled
 
 
 def compiled_buckets(max_batch_size):
@@ -81,28 +107,29 @@ class BatchedPolicyRunner:
 
         padded = transformed + [transformed[-1]] * (bucket - k)
         batched_inputs = jax.tree.map(lambda *xs: jnp.asarray(np.stack(xs, axis=0)), *padded)
-        observation = _model.Observation.from_dict(batched_inputs)
+        fused_fn = getattr(self._policy, "_sample_actions_from_dict", None)
+        if callable(fused_fn):
+            sample_input = batched_inputs
+            sample_fn = fused_fn
+        else:
+            sample_input = _model.Observation.from_dict(batched_inputs)
+            sample_fn = self._policy._sample_actions
 
         model = self._policy._model
         action_horizon = int(model.action_horizon)
         action_dim = int(model.action_dim)
 
-        noise_chunks = []
-        dummy_rng = self._policy._rng
-        for _ in range(k):
-            self._policy._rng, sample_rng = jax.random.split(self._policy._rng)
-            dummy_rng = sample_rng
-            noise_chunks.append(jax.random.normal(sample_rng, (action_horizon, action_dim)))
-        for _ in range(bucket - k):
-            noise_chunks.append(jnp.zeros((action_horizon, action_dim), dtype=jnp.float32))
-        batched_noise = jnp.stack(noise_chunks, axis=0)
+        noise_sampler = _get_noise_sampler()
+        self._policy._rng, dummy_rng, batched_noise = noise_sampler(
+            self._policy._rng, k, bucket, action_horizon, action_dim
+        )
 
         sample_kwargs = dict(getattr(self._policy, "_sample_kwargs", {}) or {})
         sample_kwargs["noise"] = batched_noise
         preprocess_h2d_ms = (time.monotonic() - t_prep0) * 1000.0
 
         started = time.monotonic()
-        batched_actions = self._policy._sample_actions(dummy_rng, observation, **sample_kwargs)
+        batched_actions = sample_fn(dummy_rng, sample_input, **sample_kwargs)
         if hasattr(batched_actions, "block_until_ready"):
             batched_actions.block_until_ready()
         gpu_infer_ms = (time.monotonic() - started) * 1000.0
