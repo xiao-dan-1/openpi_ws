@@ -197,6 +197,8 @@ def main(argv=None):
                     "episodes_per_min": episodes_per_min,
                     "rpc_timing": slice_report.get("rpc_timing"),
                 }
+                if slice_report.get("stage_timing") is not None:
+                    entry["stage_timing"] = slice_report.get("stage_timing")
                 if slice_report.get("error"):
                     entry["error"] = slice_report["error"]
                 report["slices"][spec["name"]] = entry

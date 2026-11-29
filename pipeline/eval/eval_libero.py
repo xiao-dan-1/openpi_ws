@@ -4,11 +4,13 @@ import atexit
 import concurrent.futures
 import contextlib
 import importlib.util
+import io
 import json
 import logging
 import os
 from pathlib import Path
 import queue
+import selectors
 import shutil
 import subprocess
 import sys
@@ -132,6 +134,8 @@ def _forward_args(args):
         forwarded.append("--resume")
     if args.no_videos:
         forwarded.append("--no-videos")
+    if args.shard_timeout_s != 1800.0:
+        forwarded += ["--shard-timeout-s", str(args.shard_timeout_s)]
     return forwarded
 
 
@@ -153,6 +157,8 @@ def main():
                         help="Resume an interrupted evaluation in --output-dir by skipping PASS shards")
     parser.add_argument("--no-videos", action="store_true",
                         help="Skip MP4 rollout video encoding during evaluation")
+    parser.add_argument("--shard-timeout-s", type=float, default=1800.0,
+                        help="Per-shard IPC timeout in seconds when using pooled workers (default: %(default)s)")
     parser.add_argument("--seed", type=int, default=7)
     add_runtime_arguments(parser)
     parser.add_argument("--output-dir", type=Path,
@@ -166,6 +172,8 @@ def main():
         parser.error("workers must be >= 1")
     if args.shard_trials is not None and args.shard_trials < 1:
         parser.error("shard-trials must be >= 1")
+    if args.shard_timeout_s <= 0:
+        parser.error("shard-timeout-s must be > 0")
     if args.resume and args.output_dir is None:
         parser.error("--resume requires --output-dir")
     if dispatch_simulation(parser, args, module="pipeline.eval.eval_libero", workspace=WORKSPACE,
@@ -189,6 +197,25 @@ def _terminate_processes(processes):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+
+def _readline_with_timeout(stream, timeout_s):
+    """Read one line from a pipe with a bounded wall-clock timeout; returns (timed_out, line)."""
+    if timeout_s is None or not hasattr(stream, "fileno"):
+        return False, stream.readline()
+    try:
+        fd = stream.fileno()
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return False, stream.readline()
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(fd, selectors.EVENT_READ)
+        events = sel.select(timeout=float(timeout_s))
+        if not events:
+            return True, ""
+    finally:
+        sel.close()
+    return False, stream.readline()
 
 
 def _resolve_shard_trials(task_id, num_tasks, trials, workers, shard_trials):
@@ -260,7 +287,7 @@ def run_pooled_evaluation(args, output):
                 raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
         recorded_pipeline = existing_manifest.get("pipeline_identity")
         current_pipeline = metadata.get("pipeline")
-        if recorded_pipeline is not None and current_pipeline is not None and recorded_pipeline != current_pipeline:
+        if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
             raise ValueError("Resume server metadata differs from original evaluation")
         recorded_shard_trials = existing_manifest.get("shard_trials")
         if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
@@ -320,6 +347,10 @@ def run_pooled_evaluation(args, output):
     child_env = os.environ.copy()
     child_env["OMP_NUM_THREADS"] = "1"
     child_env["LP_NUM_THREADS"] = "1"
+    child_env["OPENBLAS_NUM_THREADS"] = "1"
+    child_env["MKL_NUM_THREADS"] = "1"
+    child_env["NUMEXPR_NUM_THREADS"] = "1"
+    child_env["TORCH_NUM_THREADS"] = "1"
     if args.render_backend == "osmesa":
         child_env["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -376,7 +407,17 @@ def run_pooled_evaluation(args, output):
                 }
                 proc.stdin.write(json.dumps(task_payload) + "\n")
                 proc.stdin.flush()
-                ack_line = proc.stdout.readline()
+                shard_timeout_s = getattr(args, "shard_timeout_s", 1800.0)
+                timed_out, ack_line = _readline_with_timeout(proc.stdout, shard_timeout_s)
+                if timed_out:
+                    _terminate_processes([proc])
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:] if log_path.is_file() else ""
+                    with results_lock:
+                        worker_errors.append(
+                            f"Worker {worker_index} timed out after {shard_timeout_s}s on {shard_id}: {tail}"
+                        )
+                    stop_event.set()
+                    break
                 if not ack_line:
                     returncode = proc.poll()
                     tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:] if log_path.is_file() else ""
@@ -445,6 +486,7 @@ def run_pooled_evaluation(args, output):
         task_buckets = {}
         all_rpc_samples = []
         failed_shards = []
+        stage_totals = {}
         for shard in shards:
             shard_id = shard["shard_id"]
             data = shard_reports.get(shard_id)
@@ -470,6 +512,11 @@ def run_pooled_evaluation(args, output):
                 samples = data.get("rpc_samples") or []
                 bucket["rpc_samples"].extend(samples)
                 all_rpc_samples.extend(samples)
+                shard_stages = data.get("stage_timing")
+                if isinstance(shard_stages, dict):
+                    for stage_key, stage_val in shard_stages.items():
+                        if isinstance(stage_val, (int, float)) and not isinstance(stage_val, bool):
+                            stage_totals[stage_key] = round(stage_totals.get(stage_key, 0.0) + float(stage_val), 3)
 
         task_results = []
         for tid in sorted(task_buckets):
@@ -494,6 +541,8 @@ def run_pooled_evaluation(args, output):
         report["tasks"] = task_results
         report["elapsed_seconds"] = elapsed
         report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
+        if stage_totals:
+            report["stage_timing"] = stage_totals
         report["shards_summary"] = {
             "total": len(shards),
             "resumed": len(resumed_ids),

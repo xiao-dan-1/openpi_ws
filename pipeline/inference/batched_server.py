@@ -43,26 +43,41 @@ class BatchedPolicyRunner:
         self._policy = policy
         self.max_batch_size = int(max_batch_size)
         self.buckets = compiled_buckets(self.max_batch_size)
+        self._batch_seq = 0
 
-    def infer_batch(self, obs_list):
-        """Run batched inference for 1..max_batch_size observations, preserving single-item RNG semantics."""
+    def infer_batch_isolated(self, obs_list):
+        """Run batched inference with per-item transform isolation, returning [(result, error), ...]."""
         import jax
         import jax.numpy as jnp
         import numpy as np
         from openpi.models import model as _model
 
-        k = len(obs_list)
-        if not 1 <= k <= self.max_batch_size:
-            raise ValueError(f"Expected 1..{self.max_batch_size} observations, got {k}")
-        bucket = select_bucket(k, self.buckets)
+        total = len(obs_list)
+        if not 1 <= total <= self.max_batch_size:
+            raise ValueError(f"Expected 1..{self.max_batch_size} observations, got {total}")
 
+        t_prep0 = time.monotonic()
+        valid_indices = []
         transformed = []
         raw_states = []
-        for obs in obs_list:
-            copied = jax.tree.map(lambda x: x, obs)
-            item = self._policy._input_transform(copied)
-            raw_states.append(item["state"])
-            transformed.append(item)
+        errors = [None] * total
+        for idx, obs in enumerate(obs_list):
+            try:
+                copied = jax.tree.map(lambda x: x, obs)
+                item = self._policy._input_transform(copied)
+                raw_states.append(item["state"])
+                transformed.append(item)
+                valid_indices.append(idx)
+            except Exception as exc:
+                errors[idx] = exc
+
+        if not valid_indices:
+            return [(None, err) for err in errors]
+
+        self._batch_seq += 1
+        batch_id = self._batch_seq
+        k = len(valid_indices)
+        bucket = select_bucket(k, self.buckets)
 
         padded = transformed + [transformed[-1]] * (bucket - k)
         batched_inputs = jax.tree.map(lambda *xs: jnp.asarray(np.stack(xs, axis=0)), *padded)
@@ -84,28 +99,50 @@ class BatchedPolicyRunner:
 
         sample_kwargs = dict(getattr(self._policy, "_sample_kwargs", {}) or {})
         sample_kwargs["noise"] = batched_noise
+        preprocess_h2d_ms = (time.monotonic() - t_prep0) * 1000.0
 
         started = time.monotonic()
         batched_actions = self._policy._sample_actions(dummy_rng, observation, **sample_kwargs)
         if hasattr(batched_actions, "block_until_ready"):
             batched_actions.block_until_ready()
-        infer_ms = (time.monotonic() - started) * 1000.0
+        gpu_infer_ms = (time.monotonic() - started) * 1000.0
 
+        t_post0 = time.monotonic()
         host_actions = np.asarray(batched_actions[:k])
-        results = []
-        for idx in range(k):
-            item_out = self._policy._output_transform({
-                "state": raw_states[idx],
-                "actions": host_actions[idx],
-            })
-            item_out["policy_timing"] = {"infer_ms": infer_ms}
-            item_out["server_timing"] = {
-                "infer_ms": infer_ms,
-                "batch_size": k,
-                "padded_batch_size": bucket,
-            }
-            results.append(item_out)
-        return results
+        outputs = [None] * total
+        for pos, orig_idx in enumerate(valid_indices):
+            try:
+                outputs[orig_idx] = self._policy._output_transform({
+                    "state": raw_states[pos],
+                    "actions": host_actions[pos],
+                })
+            except Exception as exc:
+                errors[orig_idx] = exc
+        postprocess_ms = (time.monotonic() - t_post0) * 1000.0
+        server_total_ms = preprocess_h2d_ms + gpu_infer_ms + postprocess_ms
+
+        for orig_idx in valid_indices:
+            item_out = outputs[orig_idx]
+            if item_out is not None:
+                item_out["policy_timing"] = {"infer_ms": gpu_infer_ms}
+                item_out["server_timing"] = {
+                    "infer_ms": gpu_infer_ms,
+                    "preprocess_h2d_ms": preprocess_h2d_ms,
+                    "postprocess_ms": postprocess_ms,
+                    "server_total_ms": server_total_ms,
+                    "batch_id": batch_id,
+                    "batch_size": k,
+                    "padded_batch_size": bucket,
+                }
+        return [(outputs[idx], errors[idx]) for idx in range(total)]
+
+    def infer_batch(self, obs_list):
+        """Run batched inference for 1..max_batch_size observations, preserving single-item RNG semantics."""
+        pairs = self.infer_batch_isolated(obs_list)
+        for _, err in pairs:
+            if err is not None:
+                raise err
+        return [res for res, _ in pairs]
 
     def warmup(self, sample_obs):
         """Warm up every compiled bucket shape and return per-bucket elapsed seconds."""
@@ -127,6 +164,7 @@ class _BatchRequest:
     obs: dict
     enqueued_at: float
     future: asyncio.Future
+    cancelled: bool = False
 
 
 class DynamicBatchPolicyServer:
@@ -140,6 +178,7 @@ class DynamicBatchPolicyServer:
         metadata=None,
         max_batch_size=4,
         batch_timeout_ms=10.0,
+        max_queue_size=64,
         runner=None,
     ):
         self._policy = policy
@@ -148,6 +187,7 @@ class DynamicBatchPolicyServer:
         self._metadata = metadata or {}
         self._max_batch_size = int(max_batch_size)
         self._batch_timeout_s = max(0.0, float(batch_timeout_ms) / 1000.0)
+        self._max_queue_size = int(max_queue_size)
         self._runner = runner if runner is not None else BatchedPolicyRunner(policy, max_batch_size=self._max_batch_size)
         self._queue = None
         self._executor = None
@@ -158,7 +198,7 @@ class DynamicBatchPolicyServer:
     async def run(self):
         import websockets.asyncio.server as _server
 
-        self._queue = asyncio.Queue()
+        self._queue = asyncio.Queue(maxsize=max(0, self._max_queue_size))
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-batch")
         batch_task = asyncio.create_task(self._batch_loop())
         try:
@@ -180,14 +220,19 @@ class DynamicBatchPolicyServer:
             self._executor.shutdown(wait=False)
 
     async def _collect_batch(self):
-        first = await self._queue.get()
+        while True:
+            first = await self._queue.get()
+            if not (first.cancelled or first.future.done()):
+                break
         batch = [first]
         if self._max_batch_size <= 1:
             return batch
         deadline = time.monotonic() + self._batch_timeout_s
         while len(batch) < self._max_batch_size:
             while len(batch) < self._max_batch_size and not self._queue.empty():
-                batch.append(self._queue.get_nowait())
+                nxt = self._queue.get_nowait()
+                if not (nxt.cancelled or nxt.future.done()):
+                    batch.append(nxt)
             if len(batch) >= self._max_batch_size:
                 break
             remaining = deadline - time.monotonic()
@@ -195,7 +240,8 @@ class DynamicBatchPolicyServer:
                 break
             try:
                 nxt = await asyncio.wait_for(self._queue.get(), timeout=remaining)
-                batch.append(nxt)
+                if not (nxt.cancelled or nxt.future.done()):
+                    batch.append(nxt)
             except asyncio.TimeoutError:
                 break
         return batch
@@ -204,19 +250,30 @@ class DynamicBatchPolicyServer:
         loop = asyncio.get_running_loop()
         while True:
             batch = await self._collect_batch()
+            live_batch = [req for req in batch if not (req.cancelled or req.future.done())]
+            if not live_batch:
+                continue
             dispatched_at = time.monotonic()
-            obs_list = [req.obs for req in batch]
+            obs_list = [req.obs for req in live_batch]
             try:
-                results = await loop.run_in_executor(self._executor, self._runner.infer_batch, obs_list)
-                for req, res in zip(batch, results):
-                    if not req.future.done():
+                if "infer_batch" in getattr(self._runner, "__dict__", {}):
+                    results = await loop.run_in_executor(self._executor, self._runner.infer_batch, obs_list)
+                    pairs = [(res, None) for res in results]
+                else:
+                    pairs = await loop.run_in_executor(self._executor, self._runner.infer_batch_isolated, obs_list)
+                for req, (res, err) in zip(live_batch, pairs):
+                    if req.future.done():
+                        continue
+                    if err is not None:
+                        req.future.set_exception(err)
+                    else:
                         out = dict(res)
                         timing = dict(out.get("server_timing", {}))
                         timing["queue_wait_ms"] = (dispatched_at - req.enqueued_at) * 1000.0
                         out["server_timing"] = timing
                         req.future.set_result(out)
             except Exception as exc:
-                for req in batch:
+                for req in live_batch:
                     if not req.future.done():
                         req.future.set_exception(exc)
 
@@ -231,21 +288,37 @@ class DynamicBatchPolicyServer:
 
         prev_total_time = None
         loop = asyncio.get_running_loop()
+        active_req = None
         while True:
             try:
                 start_time = time.monotonic()
                 obs = msgpack_numpy.unpackb(await websocket.recv())
                 future = loop.create_future()
-                await self._queue.put(_BatchRequest(obs=obs, enqueued_at=time.monotonic(), future=future))
+                req = _BatchRequest(obs=obs, enqueued_at=time.monotonic(), future=future)
+                try:
+                    self._queue.put_nowait(req)
+                except asyncio.QueueFull:
+                    await websocket.send("Policy server queue is full (backpressure limit reached)")
+                    await websocket.close(
+                        code=websockets.frames.CloseCode.TRY_AGAIN_LATER,
+                        reason="Policy server queue is full.",
+                    )
+                    break
+                active_req = req
                 action = await future
+                active_req = None
                 if prev_total_time is not None:
                     action["server_timing"]["prev_total_ms"] = prev_total_time * 1000.0
                 await websocket.send(packer.pack(action))
                 prev_total_time = time.monotonic() - start_time
             except websockets.ConnectionClosed:
+                if active_req is not None:
+                    active_req.cancelled = True
                 logger.info("Connection from %s closed", websocket.remote_address)
                 break
             except Exception:
+                if active_req is not None:
+                    active_req.cancelled = True
                 await websocket.send(traceback.format_exc())
                 await websocket.close(
                     code=websockets.frames.CloseCode.INTERNAL_ERROR,

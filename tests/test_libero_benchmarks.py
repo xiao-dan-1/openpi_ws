@@ -25,6 +25,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(summary["p50"], 25.0)
         self.assertEqual(summary["max"], 40.0)
         self.assertGreater(summary["p95"], 35.0)
+        self.assertGreaterEqual(summary["p99"], summary["p95"])
 
     def test_summarize_rpc_samples_handles_missing_and_clamps_overhead(self):
         summary = metrics.summarize_rpc_samples([
@@ -35,24 +36,57 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(summary["requests"], 3)
         self.assertEqual(summary["client_rtt_ms"]["count"], 3)
         self.assertEqual(summary["server_infer_ms"]["count"], 2)
-        self.assertEqual(summary["network_overhead_ms"]["count"], 2)
+        self.assertIsNone(summary["queue_wait_ms"])
+        self.assertIsNone(summary["server_non_model_ms"])
+        self.assertEqual(summary["wire_overhead_ms"]["count"], 2)
         self.assertEqual(summary["network_overhead_ms"]["p50"], 10.0)
         self.assertEqual(summary["network_overhead_ms"]["max"], 20.0)
         self.assertNotIn("batch_stats", summary)
 
-    def test_summarize_rpc_samples_computes_batch_stats(self):
-        summary = metrics.summarize_rpc_samples([
-            [100.0, 80.0, 2, 2],
-            [110.0, 85.0, 3, 4],
-            [90.0, 70.0, 1, 1],
-        ])
-        self.assertEqual(summary["requests"], 3)
+    def test_summarize_rpc_samples_computes_unbiased_per_batch_and_5seg_stats(self):
+        # Simulate two GPU forward passes:
+        # Batch 1: bucket=2, actual=2 (2 request samples)
+        # Batch 2: bucket=1, actual=1 (1 request sample)
+        # True per-batch averages across 2 batches: avg_batch_size=1.5, avg_padded=1.5, fill_rate=1.0
+        # Add 1 more Batch 3: bucket=4, actual=2 (2 request samples)
+        # Across 3 forward calls: avg_batch_size=(2+1+2)/3=1.667, avg_padded=(2+1+4)/3=2.333, fill_rate=5/7=0.714
+        samples = [
+            metrics.make_rpc_sample(100.0, {"server_timing": {
+                "infer_ms": 80.0, "preprocess_h2d_ms": 4.0, "postprocess_ms": 1.0,
+                "queue_wait_ms": 2.0, "batch_id": 1, "batch_size": 2, "padded_batch_size": 2,
+            }}),
+            metrics.make_rpc_sample(102.0, {"server_timing": {
+                "infer_ms": 80.0, "preprocess_h2d_ms": 4.0, "postprocess_ms": 1.0,
+                "queue_wait_ms": 4.0, "batch_id": 1, "batch_size": 2, "padded_batch_size": 2,
+            }}),
+            metrics.make_rpc_sample(90.0, {"server_timing": {
+                "infer_ms": 70.0, "preprocess_h2d_ms": 3.0, "postprocess_ms": 1.0,
+                "queue_wait_ms": 1.0, "batch_id": 2, "batch_size": 1, "padded_batch_size": 1,
+            }}),
+            metrics.make_rpc_sample(140.0, {"server_timing": {
+                "infer_ms": 110.0, "preprocess_h2d_ms": 5.0, "postprocess_ms": 1.0,
+                "queue_wait_ms": 3.0, "batch_id": 3, "batch_size": 2, "padded_batch_size": 4,
+            }}),
+            metrics.make_rpc_sample(141.0, {"server_timing": {
+                "infer_ms": 110.0, "preprocess_h2d_ms": 5.0, "postprocess_ms": 1.0,
+                "queue_wait_ms": 4.0, "batch_id": 3, "batch_size": 2, "padded_batch_size": 4,
+            }}),
+        ]
+        summary = metrics.summarize_rpc_samples(samples)
+        self.assertEqual(summary["requests"], 5)
+        self.assertEqual(summary["queue_wait_ms"]["p50"], 3.0)
+        self.assertEqual(summary["server_non_model_ms"]["p50"], 5.0)
+        # Sorted wire overheads: [13.0, 13.0, 15.0, 21.0, 21.0] -> p50=15.0
+        self.assertEqual(summary["wire_overhead_ms"]["p50"], 15.0)
         self.assertEqual(summary["batch_stats"], {
-            "samples": 3,
-            "avg_batch_size": 2.0,
+            "samples": 5,
+            "est_forward_calls": 3.0,
+            "avg_batch_size": 1.667,
             "avg_padded_batch_size": 2.333,
-            "fill_rate": 0.857,
-            "bucket_counts": {"1": 1, "2": 1, "4": 1},
+            "fill_rate": 0.714,
+            "bucket_forward_calls": {"1": 1.0, "2": 1.0, "4": 1.0},
+            "bucket_request_counts": {"1": 1, "2": 2, "4": 2},
+            "bucket_counts": {"1": 1, "2": 2, "4": 2},
         })
 
 

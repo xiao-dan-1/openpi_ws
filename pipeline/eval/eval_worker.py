@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import gc
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -49,21 +50,106 @@ def _is_transient_rpc_error(exc):
     return module_name.startswith("websockets")
 
 
-class _ReconnectingTimedClient:
-    """Persistent WebSocket client with bounded reconnect on transient drops."""
+class _BoundedWebsocketClient:
+    """Bounded-timeout sync WebSocket client that fails fast instead of looping in _wait_for_server."""
 
-    def __init__(self, client_cls, host, port, *, max_retries=3, retry_backoff_base=0.5):
+    def __init__(self, host, port, *, open_timeout=10.0, recv_timeout=60.0):
+        from openpi_client import msgpack_numpy
+        from websockets.sync.client import connect
+
+        if str(host).startswith("ws"):
+            uri = str(host)
+        else:
+            uri = "ws://{}".format(host)
+        if port is not None:
+            uri = "{}:{}".format(uri, port)
+        kwargs = {
+            "compression": None,
+            "max_size": None,
+            "open_timeout": float(open_timeout),
+        }
+        if "proxy" in inspect.signature(connect).parameters:
+            kwargs["proxy"] = None
+        self._recv_timeout = float(recv_timeout)
+        self._packer = msgpack_numpy.Packer()
+        self._unpackb = msgpack_numpy.unpackb
+        self._ws = connect(uri, **kwargs)
+        try:
+            self._server_metadata = self._unpackb(self._ws.recv(timeout=float(open_timeout)))
+        except Exception:
+            self.close()
+            raise
+        self.last_pack_s = 0.0
+
+    def get_server_metadata(self):
+        return self._server_metadata
+
+    def infer(self, obs):
+        pack_started = time.perf_counter()
+        data = self._packer.pack(obs)
+        self.last_pack_s = time.perf_counter() - pack_started
+        self._ws.send(data)
+        response = self._ws.recv(timeout=self._recv_timeout)
+        if isinstance(response, str):
+            raise RuntimeError("Error in inference server:\n{}".format(response))
+        return self._unpackb(response)
+
+    def close(self):
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
+def _should_use_bounded_ws(client_cls):
+    if client_cls is None:
+        return True
+    return (
+        getattr(client_cls, "__name__", "") == "WebsocketClientPolicy"
+        and getattr(client_cls, "__module__", "") == "openpi_client.websocket_client_policy"
+    )
+
+
+class _ReconnectingTimedClient:
+    """Persistent WebSocket client with bounded connect/recv timeouts and reconnect on transient drops."""
+
+    def __init__(
+        self,
+        client_cls,
+        host,
+        port,
+        *,
+        max_retries=3,
+        retry_backoff_base=0.5,
+        open_timeout=10.0,
+        recv_timeout=60.0,
+    ):
         self._client_cls = client_cls
         self._host = host
         self._port = port
         self._max_retries = int(max_retries)
         self._retry_backoff_base = float(retry_backoff_base)
+        self._open_timeout = float(open_timeout)
+        self._recv_timeout = float(recv_timeout)
         self._client = None
         self.rpc_samples = []
+        self.client_pack_s = 0.0
+        self.rpc_wait_s = 0.0
 
     def _ensure_connected(self):
         if self._client is None:
-            self._client = self._client_cls(self._host, self._port)
+            if _should_use_bounded_ws(self._client_cls):
+                self._client = _BoundedWebsocketClient(
+                    self._host,
+                    self._port,
+                    open_timeout=self._open_timeout,
+                    recv_timeout=self._recv_timeout,
+                )
+            else:
+                self._client = self._client_cls(self._host, self._port)
         return self._client
 
     def close(self):
@@ -93,7 +179,11 @@ class _ReconnectingTimedClient:
                 client = self._ensure_connected()
                 started = time.perf_counter()
                 response = client.infer(obs)
-                client_rtt_ms = (time.perf_counter() - started) * 1000.0
+                elapsed_s = time.perf_counter() - started
+                pack_s = float(getattr(client, "last_pack_s", 0.0) or 0.0)
+                client_rtt_ms = elapsed_s * 1000.0
+                self.client_pack_s += pack_s
+                self.rpc_wait_s += max(0.0, elapsed_s - pack_s)
                 self.rpc_samples.append(make_rpc_sample(client_rtt_ms, response))
                 return response
             except Exception as exc:
@@ -112,6 +202,41 @@ class _ReconnectingTimedClient:
 
     def __getattr__(self, name):
         return getattr(self._ensure_connected(), name)
+
+
+class _TimedEnv:
+    """Thin proxy around a LIBERO environment to accumulate reset and step+render time."""
+
+    def __init__(self, env, timers):
+        self._env = env
+        self._timers = timers
+
+    def reset(self):
+        started = time.perf_counter()
+        out = self._env.reset()
+        self._timers["reset_s"] += time.perf_counter() - started
+        return out
+
+    def set_init_state(self, state):
+        started = time.perf_counter()
+        out = self._env.set_init_state(state)
+        self._timers["reset_s"] += time.perf_counter() - started
+        return out
+
+    def step(self, action):
+        started = time.perf_counter()
+        out = self._env.step(action)
+        self._timers["sim_step_render_s"] += time.perf_counter() - started
+        return out
+
+    def close(self):
+        close_fn = getattr(self._env, "close", None)
+        if callable(close_fn):
+            return close_fn()
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
 
 
 def _atomic_write_json(path, payload):
@@ -142,6 +267,14 @@ def _run_shard(task, official, client, evaluation_log_cls):
     shard_result_path = Path(task["shard_result_path"])
 
     client.rpc_samples = []
+    client.client_pack_s = 0.0
+    client.rpc_wait_s = 0.0
+    timers = {
+        "env_init_s": 0.0,
+        "reset_s": 0.0,
+        "sim_step_render_s": 0.0,
+        "client_image_preproc_s": 0.0,
+    }
     capture = evaluation_log_cls()
     logging.getLogger().addHandler(capture)
     started = time.monotonic()
@@ -161,6 +294,7 @@ def _run_shard(task, official, client, evaluation_log_cls):
         "elapsed_seconds": 0.0,
         "rpc_samples": [],
         "rpc_timing": None,
+        "stage_timing": None,
         "runtime_errors": [],
     }
     try:
@@ -183,13 +317,26 @@ def _run_shard(task, official, client, evaluation_log_cls):
             stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", filtered_benchmark_dict))
             if no_videos and hasattr(official, "imageio"):
                 stack.enter_context(patch.object(official.imageio, "mimwrite", lambda *a, **kw: None))
+            if hasattr(official, "image_tools") and hasattr(official.image_tools, "resize_with_pad"):
+                real_resize_with_pad = official.image_tools.resize_with_pad
+
+                def timed_resize_with_pad(*r_args, **r_kwargs):
+                    r_started = time.perf_counter()
+                    out = real_resize_with_pad(*r_args, **r_kwargs)
+                    timers["client_image_preproc_s"] += time.perf_counter() - r_started
+                    return out
+
+                stack.enter_context(patch.object(official.image_tools, "resize_with_pad", timed_resize_with_pad))
             if hasattr(official, "_get_libero_env"):
                 real_get_env = official._get_libero_env
 
                 def tracked_get_env(*env_args, **env_kwargs):
+                    e_started = time.perf_counter()
                     env, desc = real_get_env(*env_args, **env_kwargs)
-                    created_envs.append(env)
-                    return env, desc
+                    timers["env_init_s"] += time.perf_counter() - e_started
+                    timed_env = _TimedEnv(env, timers)
+                    created_envs.append(timed_env)
+                    return timed_env, desc
 
                 stack.enter_context(patch.object(official, "_get_libero_env", tracked_get_env))
             if (hasattr(official, "_websocket_client_policy")
@@ -215,8 +362,26 @@ def _run_shard(task, official, client, evaluation_log_cls):
             if capture.total_successes is not None
             else round(capture.success_rate * capture.total_episodes)
         )
-        elapsed = round(time.monotonic() - started, 3)
+        raw_elapsed = time.monotonic() - started
+        elapsed = round(raw_elapsed, 3)
         samples = list(client.rpc_samples)
+        accounted = (
+            timers["env_init_s"]
+            + timers["reset_s"]
+            + timers["sim_step_render_s"]
+            + timers["client_image_preproc_s"]
+            + client.client_pack_s
+            + client.rpc_wait_s
+        )
+        stage_timing = {
+            "env_init_s": round(timers["env_init_s"], 3),
+            "reset_s": round(timers["reset_s"], 3),
+            "sim_step_render_s": round(timers["sim_step_render_s"], 3),
+            "client_image_preproc_s": round(timers["client_image_preproc_s"], 3),
+            "client_pack_s": round(client.client_pack_s, 3),
+            "rpc_wait_s": round(client.rpc_wait_s, 3),
+            "unaccounted_s": round(max(0.0, raw_elapsed - accounted), 3),
+        }
         report.update(
             status="PASS",
             episodes_completed=capture.total_episodes,
@@ -225,11 +390,30 @@ def _run_shard(task, official, client, evaluation_log_cls):
             elapsed_seconds=elapsed,
             rpc_samples=samples,
             rpc_timing=summarize_rpc_samples(samples),
+            stage_timing=stage_timing,
         )
     except (Exception, FatalPolicyConnectionError) as error:
-        report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        raw_elapsed = time.monotonic() - started
+        accounted = (
+            timers["env_init_s"]
+            + timers["reset_s"]
+            + timers["sim_step_render_s"]
+            + timers["client_image_preproc_s"]
+            + client.client_pack_s
+            + client.rpc_wait_s
+        )
+        report["elapsed_seconds"] = round(raw_elapsed, 3)
         report["rpc_samples"] = list(client.rpc_samples)
         report["rpc_timing"] = summarize_rpc_samples(report["rpc_samples"])
+        report["stage_timing"] = {
+            "env_init_s": round(timers["env_init_s"], 3),
+            "reset_s": round(timers["reset_s"], 3),
+            "sim_step_render_s": round(timers["sim_step_render_s"], 3),
+            "client_image_preproc_s": round(timers["client_image_preproc_s"], 3),
+            "client_pack_s": round(client.client_pack_s, 3),
+            "rpc_wait_s": round(client.rpc_wait_s, 3),
+            "unaccounted_s": round(max(0.0, raw_elapsed - accounted), 3),
+        }
         report["error"] = "{}: {}".format(type(error).__name__, error)
     finally:
         logging.getLogger().removeHandler(capture)
@@ -283,9 +467,16 @@ def parse_args(argv=None):
     parser.add_argument("--render-backend", choices=["osmesa", "egl"], default="osmesa")
     parser.add_argument("--log-file", type=Path)
     parser.add_argument("--max-retries", type=int, default=3)
+    parser.add_argument("--open-timeout", type=float, default=10.0)
+    parser.add_argument("--recv-timeout", type=float, default=60.0)
     args = parser.parse_args(argv)
-    if not 1 <= args.port <= 65535 or args.max_retries < 0:
-        parser.error("--port must be in 1..65535 and --max-retries >= 0")
+    if (
+        not 1 <= args.port <= 65535
+        or args.max_retries < 0
+        or args.open_timeout <= 0
+        or args.recv_timeout <= 0
+    ):
+        parser.error("--port must be in 1..65535, --max-retries >= 0, and timeouts > 0")
     return args
 
 
@@ -299,7 +490,12 @@ def main(argv=None):
     official = _load_official_evaluator(WORKSPACE)
     real_client_cls = official._websocket_client_policy.WebsocketClientPolicy
     client = _ReconnectingTimedClient(
-        real_client_cls, args.host, args.port, max_retries=args.max_retries
+        real_client_cls,
+        args.host,
+        args.port,
+        max_retries=args.max_retries,
+        open_timeout=args.open_timeout,
+        recv_timeout=args.recv_timeout,
     )
     try:
         for raw_line in sys.stdin:

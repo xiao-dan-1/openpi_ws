@@ -193,7 +193,116 @@ class BatchedServerTests(unittest.TestCase):
             self.assertEqual(len(results), 4)
             self.assertTrue(all(np.asarray(res["actions"]).shape == (10, 7) for res in results))
             self.assertTrue(any(res["server_timing"]["batch_size"] > 1 for res in results))
+            for res in results:
+                timing = res["server_timing"]
+                self.assertIn("queue_wait_ms", timing)
+                self.assertIn("preprocess_h2d_ms", timing)
+                self.assertIn("postprocess_ms", timing)
+                self.assertGreaterEqual(timing["batch_id"], 1)
             self.assertEqual(results[0]["actions"].dtype, msgpack_numpy.unpackb(msgpack_numpy.packb(results[0]["actions"])).dtype)
+        finally:
+            loop_holder["loop"].call_soon_threadsafe(stop_event["event"].set)
+            thread.join(timeout=5.0)
+
+    def test_bad_request_isolated_from_valid_concurrent_request(self):
+        policy = _make_fake_policy(seed=11)
+        runner = batched_server.BatchedPolicyRunner(policy, max_batch_size=4)
+        runner.warmup(_sample_obs(0.5))
+
+        bad_obs = {"observation/state": np.zeros((8,), dtype=np.float32)}  # missing image keys
+        good_obs = _sample_obs(1.25)
+        pairs = runner.infer_batch_isolated([bad_obs, good_obs])
+        self.assertEqual(len(pairs), 2)
+        self.assertIsNone(pairs[0][0])
+        self.assertIsInstance(pairs[0][1], KeyError)
+        self.assertIsNotNone(pairs[1][0])
+        self.assertIsNone(pairs[1][1])
+        self.assertEqual(pairs[1][0]["server_timing"]["batch_size"], 1)
+        self.assertEqual(pairs[1][0]["server_timing"]["padded_batch_size"], 1)
+
+    def test_max_queue_size_enforces_backpressure(self):
+        policy = _make_fake_policy(seed=19)
+        runner = batched_server.BatchedPolicyRunner(policy, max_batch_size=2)
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def blocking_infer_isolated(obs_list):
+            entered.set()
+            gate.wait(timeout=5.0)
+            return batched_server.BatchedPolicyRunner.infer_batch_isolated(runner, obs_list)
+
+        server = batched_server.DynamicBatchPolicyServer(
+            policy,
+            host="127.0.0.1",
+            port=0,
+            metadata={"pipeline": {"checkpoint_step": 29999}},
+            max_batch_size=2,
+            batch_timeout_ms=1.0,
+            max_queue_size=1,
+            runner=runner,
+        )
+        server._runner.infer_batch_isolated = blocking_infer_isolated
+
+        ready = threading.Event()
+        port_holder = {}
+        loop_holder = {}
+        stop_event = {}
+
+        async def serve_until_stopped():
+            import websockets.asyncio.server as _ws_server
+
+            server._queue = asyncio.Queue(maxsize=1)
+            server._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            batch_task = asyncio.create_task(server._batch_loop())
+            stopper = asyncio.Event()
+            stop_event["event"] = stopper
+            loop_holder["loop"] = asyncio.get_running_loop()
+            try:
+                async with _ws_server.serve(
+                    server._handler,
+                    "127.0.0.1",
+                    0,
+                    compression=None,
+                    max_size=None,
+                    process_request=batched_server._health_check,
+                ) as ws_srv:
+                    port_holder["port"] = ws_srv.sockets[0].getsockname()[1]
+                    ready.set()
+                    await stopper.wait()
+            finally:
+                gate.set()
+                batch_task.cancel()
+                try:
+                    await batch_task
+                except asyncio.CancelledError:
+                    pass
+                server._executor.shutdown(wait=False)
+
+        thread = threading.Thread(target=lambda: asyncio.run(serve_until_stopped()), daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(timeout=5.0))
+        port = port_holder["port"]
+        try:
+            clients = [WebsocketClientPolicy("127.0.0.1", port) for _ in range(3)]
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    fut0 = pool.submit(clients[0].infer, _sample_obs(1.0))
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    fut1 = pool.submit(clients[1].infer, _sample_obs(2.0))
+                    time.sleep(0.05)
+                    fut2 = pool.submit(clients[2].infer, _sample_obs(3.0))
+                    time.sleep(0.05)
+                    gate.set()
+                    r0 = fut0.result(timeout=5.0)
+                    r1 = fut1.result(timeout=5.0)
+                    self.assertEqual(np.asarray(r0["actions"]).shape, (10, 7))
+                    self.assertEqual(np.asarray(r1["actions"]).shape, (10, 7))
+                    with self.assertRaisesRegex(RuntimeError, "queue is full"):
+                        fut2.result(timeout=5.0)
+            finally:
+                for client in clients:
+                    if hasattr(client, "_ws") and client._ws is not None:
+                        client._ws.close()
         finally:
             loop_holder["loop"].call_soon_threadsafe(stop_event["event"].set)
             thread.join(timeout=5.0)

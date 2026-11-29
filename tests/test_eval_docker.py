@@ -5,8 +5,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -389,7 +391,15 @@ class EvalEntrypointTests(unittest.TestCase):
                 self.assertEqual(report["rpc_timing"]["server_infer_ms"]["p50"], 10.0)
                 self.assertIsNotNone(report["episodes_per_min"])
                 self.assertEqual([item["task_id"] for item in report["tasks"]], list(range(10)))
-                self.assertTrue(all(env["OMP_NUM_THREADS"] == "1" and env["LP_NUM_THREADS"] == "1" for env in seen_envs))
+                self.assertTrue(all(
+                    env["OMP_NUM_THREADS"] == "1"
+                    and env["LP_NUM_THREADS"] == "1"
+                    and env["OPENBLAS_NUM_THREADS"] == "1"
+                    and env["MKL_NUM_THREADS"] == "1"
+                    and env["NUMEXPR_NUM_THREADS"] == "1"
+                    and env["TORCH_NUM_THREADS"] == "1"
+                    for env in seen_envs
+                ))
                 if save:
                     self.assertEqual(json.loads((output / "result.json").read_text()), report)
                     self.assertEqual(len(list((output / "videos").glob("*.mp4"))), 10)
@@ -516,6 +526,50 @@ class EvalEntrypointTests(unittest.TestCase):
         )
         with self.assertRaises(eval_worker.FatalPolicyConnectionError):
             dead.infer({})
+
+    def test_real_bounded_client_fails_fast_on_closed_port_without_infinite_wait(self):
+        from pipeline.eval import eval_worker
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+
+        client = eval_worker._ReconnectingTimedClient(
+            None,
+            "127.0.0.1",
+            closed_port,
+            max_retries=1,
+            retry_backoff_base=0.05,
+            open_timeout=1.0,
+            recv_timeout=1.0,
+        )
+        started = time.monotonic()
+        with self.assertRaises(eval_worker.FatalPolicyConnectionError):
+            client.infer({"observation/state": [0.0] * 8})
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+
+    def test_resume_rejects_one_sided_missing_pipeline_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "resume_mismatch"
+            output.mkdir(parents=True)
+            (output / "shards_manifest.json").write_text(json.dumps({
+                "suite": "libero_spatial",
+                "task_id": None,
+                "trials_per_task": 1,
+                "seed": 7,
+                "shard_trials": 1,
+                "pipeline_identity": {"checkpoint_step": 29999},
+            }))
+            argv = [
+                "eval_libero", "--host", "127.0.0.1", "--port", "8000",
+                "--trials", "1", "--resume", "--no-videos", "--output-dir", str(output),
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(runtime, "in_container", return_value=True), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={}), \
+                 self.assertRaisesRegex(ValueError, "Resume server metadata differs"):
+                eval_libero.main()
 
     def test_run_evaluation_records_rpc_timing_and_episodes_per_min(self):
         with tempfile.TemporaryDirectory() as directory:

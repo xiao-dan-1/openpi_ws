@@ -167,6 +167,8 @@ def main():
                         help="Enable dynamic micro-batching when > 1 (default: 1, upstream server)")
     parser.add_argument("--batch-timeout-ms", type=float, default=10.0,
                         help="Maximum wait window (ms) to coalesce concurrent requests when --max-batch-size > 1")
+    parser.add_argument("--max-queue-size", type=int, default=64,
+                        help="Maximum pending request queue size for backpressure when --max-batch-size > 1")
     parser.add_argument("--compile-cache-dir", type=Path,
                         help="Persistent JAX/XLA compilation cache directory (default: ~/.cache/jax)")
     parser.add_argument("--no-compile-cache", action="store_true",
@@ -176,8 +178,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
-    if args.max_batch_size < 1 or args.batch_timeout_ms < 0:
-        parser.error("--max-batch-size must be >= 1 and --batch-timeout-ms must be >= 0")
+    if args.max_batch_size < 1 or args.batch_timeout_ms < 0 or args.max_queue_size < 1:
+        parser.error("--max-batch-size must be >= 1, --batch-timeout-ms >= 0, and --max-queue-size >= 1")
     if "," in args.gpu:
         parser.error("Policy inference requires one GPU")
     # Match Q5 training's exact revision whitelist, including shallow checkouts.
@@ -260,6 +262,7 @@ def main():
         "config": args.policy_config, "checkpoint": str(checkpoint), "gpu": args.gpu,
         "host": args.host, "port": args.port, "warmup_seconds": warmup_seconds,
         "max_batch_size": args.max_batch_size, "batch_timeout_ms": args.batch_timeout_ms,
+        "max_queue_size": args.max_queue_size,
         "compile_cache_dir": compile_cache_dir, "metadata": metadata,
     }
     if warmup_buckets is not None:
@@ -270,7 +273,8 @@ def main():
     if runner is not None:
         DynamicBatchPolicyServer(
             policy, host=args.host, port=args.port, metadata=metadata,
-            max_batch_size=args.max_batch_size, batch_timeout_ms=args.batch_timeout_ms, runner=runner,
+            max_batch_size=args.max_batch_size, batch_timeout_ms=args.batch_timeout_ms,
+            max_queue_size=args.max_queue_size, runner=runner,
         ).serve_forever()
     else:
         WebsocketPolicyServer(policy, host=args.host, port=args.port, metadata=metadata).serve_forever()
