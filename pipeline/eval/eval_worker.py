@@ -15,6 +15,13 @@ from unittest.mock import patch
 
 from pipeline.common.config import WORKSPACE
 from pipeline.common.metrics import make_rpc_sample, summarize_rpc_samples
+from pipeline.eval.libero_plus import (
+    BENCHMARK_CHOICES,
+    PROMPT_MODE_CHOICES,
+    clamp_video_path,
+    extract_clean_prompt,
+    patch_libero_plus_env_args,
+)
 from pipeline.inference.policy_rpc import prepare_client
 
 
@@ -37,7 +44,17 @@ class _TrialSliceSuite:
 
     def get_task_init_states(self, _index):
         all_states = self._suite.get_task_init_states(self._task_id)
-        return [all_states[index] for index in self._trial_indices]
+        num_states = len(all_states)
+        selected = []
+        for index in self._trial_indices:
+            if not 0 <= index < num_states:
+                raise ValueError(
+                    "trial index {} out of range for task_id={} (num_init_states={})".format(
+                        index, self._task_id, num_states
+                    )
+                )
+            selected.append(all_states[index])
+        return selected
 
     def __getattr__(self, name):
         return getattr(self._suite, name)
@@ -227,6 +244,7 @@ class _TimedEnv:
         started = time.perf_counter()
         out = self._env.step(action)
         self._timers["sim_step_render_s"] += time.perf_counter() - started
+        self._timers["step_count"] = self._timers.get("step_count", 0) + 1
         return out
 
     def close(self):
@@ -283,13 +301,15 @@ def _trim_process_heap():
         return False
 
 
-def _run_shard(task, official, client, evaluation_log_cls):
+def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="libero", default_prompt_mode="raw"):
     shard_id = task["shard_id"]
     suite_name = task["suite"]
     task_id = int(task["task_id"])
     trial_indices = [int(i) for i in task["trial_indices"]]
     seed = int(task["seed"])
     no_videos = bool(task.get("no_videos", False))
+    benchmark = task.get("benchmark") or default_benchmark
+    prompt_mode = task.get("prompt_mode") or default_prompt_mode
     video_dir = Path(task["video_dir"])
     shard_result_path = Path(task["shard_result_path"])
 
@@ -301,6 +321,7 @@ def _run_shard(task, official, client, evaluation_log_cls):
         "reset_s": 0.0,
         "sim_step_render_s": 0.0,
         "client_image_preproc_s": 0.0,
+        "step_count": 0,
     }
     capture = evaluation_log_cls()
     logging.getLogger().addHandler(capture)
@@ -324,6 +345,14 @@ def _run_shard(task, official, client, evaluation_log_cls):
         "stage_timing": None,
         "runtime_errors": [],
     }
+    if benchmark == "libero_plus":
+        report.update({
+            "benchmark": benchmark,
+            "prompt_mode": prompt_mode,
+            "perturbation": task.get("perturbation"),
+            "difficulty_level": task.get("difficulty_level"),
+            "task_name": task.get("task_name"),
+        })
     try:
         eval_args = official.Args(
             host=client._host,
@@ -342,8 +371,23 @@ def _run_shard(task, official, client, evaluation_log_cls):
                 return {**original, suite_name: lambda: _TrialSliceSuite(factory(), task_id, trial_indices)}
 
             stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", filtered_benchmark_dict))
+            if benchmark == "libero_plus" and hasattr(official, "OffScreenRenderEnv"):
+                real_offscreen_env = official.OffScreenRenderEnv
+
+                def compatible_offscreen_env(*env_args, **env_kwargs):
+                    clean_args, clean_kwargs = patch_libero_plus_env_args(env_args, env_kwargs)
+                    return real_offscreen_env(*clean_args, **clean_kwargs)
+
+                stack.enter_context(patch.object(official, "OffScreenRenderEnv", compatible_offscreen_env))
             if no_videos and hasattr(official, "imageio"):
                 stack.enter_context(patch.object(official.imageio, "mimwrite", lambda *a, **kw: None))
+            elif benchmark == "libero_plus" and hasattr(official, "imageio") and hasattr(official.imageio, "mimwrite"):
+                real_mimwrite = official.imageio.mimwrite
+
+                def bounded_mimwrite(uri, *m_args, **m_kwargs):
+                    return real_mimwrite(clamp_video_path(uri), *m_args, **m_kwargs)
+
+                stack.enter_context(patch.object(official.imageio, "mimwrite", bounded_mimwrite))
             if hasattr(official, "image_tools") and hasattr(official.image_tools, "resize_with_pad"):
                 real_resize_with_pad = official.image_tools.resize_with_pad
 
@@ -361,6 +405,8 @@ def _run_shard(task, official, client, evaluation_log_cls):
                     e_started = time.perf_counter()
                     env, desc = real_get_env(*env_args, **env_kwargs)
                     timers["env_init_s"] += time.perf_counter() - e_started
+                    if benchmark == "libero_plus" and prompt_mode == "clean":
+                        desc = extract_clean_prompt(env, desc)
                     timed_env = _TimedEnv(env, timers)
                     created_envs.append(timed_env)
                     return timed_env, desc
@@ -419,6 +465,8 @@ def _run_shard(task, official, client, evaluation_log_cls):
             rpc_timing=summarize_rpc_samples(samples),
             stage_timing=stage_timing,
         )
+        if benchmark == "libero_plus":
+            report["step_count"] = timers["step_count"]
     except (Exception, FatalPolicyConnectionError) as error:
         raw_elapsed = time.monotonic() - started
         accounted = (
@@ -492,6 +540,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--benchmark", choices=list(BENCHMARK_CHOICES), default="libero")
+    parser.add_argument("--prompt-mode", choices=list(PROMPT_MODE_CHOICES), default="raw")
     parser.add_argument("--render-backend", choices=["osmesa", "egl"], default="osmesa")
     parser.add_argument("--log-file", type=Path)
     parser.add_argument("--max-retries", type=int, default=3)
@@ -514,7 +564,10 @@ def main(argv=None):
     from pipeline.eval.eval_libero import EvaluationLog, prepare_simulation
 
     prepare_client(args.host)
-    prepare_simulation(args.render_backend)
+    if args.benchmark == "libero":
+        prepare_simulation(args.render_backend)
+    else:
+        prepare_simulation(args.render_backend, benchmark=args.benchmark)
     official = _load_official_evaluator(WORKSPACE)
     real_client_cls = official._websocket_client_policy.WebsocketClientPolicy
     client = _ReconnectingTimedClient(
@@ -531,7 +584,17 @@ def main(argv=None):
             if not line:
                 continue
             task = json.loads(line)
-            ack = _run_shard(task, official, client, EvaluationLog)
+            if args.benchmark == "libero" and args.prompt_mode == "raw" and "benchmark" not in task:
+                ack = _run_shard(task, official, client, EvaluationLog)
+            else:
+                ack = _run_shard(
+                    task,
+                    official,
+                    client,
+                    EvaluationLog,
+                    default_benchmark=args.benchmark,
+                    default_prompt_mode=args.prompt_mode,
+                )
             ipc_out.write(json.dumps(ack) + "\n")
             ipc_out.flush()
     finally:

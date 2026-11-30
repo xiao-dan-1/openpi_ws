@@ -22,6 +22,20 @@ from unittest.mock import patch
 from pipeline.common.config import WORKSPACE
 from pipeline.common.metrics import make_rpc_sample, summarize_rpc_samples
 from pipeline.common.reporting import artifact_directory, emit_report
+from pipeline.eval.libero_plus import (
+    BENCHMARK_CHOICES,
+    PROMPT_MODE_CHOICES,
+    clamp_video_path,
+    extract_clean_prompt,
+    libero_plus_root,
+    load_task_classification,
+    magick_runtime_env,
+    normalize_perturbations,
+    patch_libero_plus_env_args,
+    select_libero_plus_tasks,
+    sensor_noise_weight_multiplier,
+    summarize_by_perturbation,
+)
 from pipeline.eval.runtime import add_runtime_arguments, dispatch_simulation
 from pipeline.inference.policy_rpc import read_server_metadata
 
@@ -60,7 +74,7 @@ class EvaluationLog(logging.Handler):
             self.success_rate = float(message.split(": ", 1)[1])
 
 
-def prepare_simulation(backend):
+def prepare_simulation(backend, benchmark="libero"):
     if sys.version_info[:2] != (3, 8):
         raise RuntimeError("LIBERO simulation requires Python 3.8")
     if backend == "osmesa":
@@ -70,17 +84,35 @@ def prepare_simulation(backend):
     os.environ["PYNPUT_BACKEND"] = "dummy"
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     os.environ.setdefault("LP_NUM_THREADS", "4")
-    root = WORKSPACE / "openpi/third_party/libero/libero/libero"
+
+    is_libero_plus = benchmark == "libero_plus"
+    if is_libero_plus:
+        for key, value in magick_runtime_env(WORKSPACE, os.environ).items():
+            os.environ[key] = value
+        libero_pkg_root = libero_plus_root(WORKSPACE)
+        root = libero_pkg_root / "libero/libero"
+        classification_file = root / "benchmark/task_classification.json"
+        if not classification_file.is_file():
+            raise FileNotFoundError(
+                f"Missing LIBERO-Plus task classification: {classification_file}"
+            )
+    else:
+        libero_pkg_root = WORKSPACE / "openpi/third_party/libero"
+        root = libero_pkg_root / "libero/libero"
+
     required_paths = {
         "benchmark_root": root,
         "bddl_files": root / "bddl_files",
         "init_states": root / "init_files",
         "assets": root / "assets",
     }
+    label = "LIBERO-Plus" if is_libero_plus else "LIBERO"
     for key, path in required_paths.items():
         if not path.is_dir():
-            raise FileNotFoundError(f"Missing LIBERO {key}: {path}")
-    temporary = tempfile.TemporaryDirectory(prefix="openpi-libero-runtime-")
+            raise FileNotFoundError(f"Missing {label} {key}: {path}")
+
+    prefix = "openpi-libero-plus-runtime-" if is_libero_plus else "openpi-libero-runtime-"
+    temporary = tempfile.TemporaryDirectory(prefix=prefix)
     # LIBERO caches its config path at import time, so keep it until the process exits.
     atexit.register(temporary.cleanup)
     temp_root = Path(temporary.name)
@@ -98,10 +130,33 @@ def prepare_simulation(backend):
     os.environ["LIBERO_CONFIG_PATH"] = str(config_dir)
     for extra_path in (
         str(WORKSPACE / "openpi/packages/openpi-client/src"),
-        str(WORKSPACE / "openpi/third_party/libero"),
+        str(libero_pkg_root),
     ):
         if extra_path not in sys.path:
             sys.path.insert(0, extra_path)
+    if sys.path and sys.path[0] != str(libero_pkg_root):
+        if str(libero_pkg_root) in sys.path:
+            sys.path.remove(str(libero_pkg_root))
+        sys.path.insert(0, str(libero_pkg_root))
+
+
+class _SelectedTasksSuite:
+    def __init__(self, suite, task_ids):
+        self._suite = suite
+        self._task_ids = [int(tid) for tid in task_ids]
+        for tid in self._task_ids:
+            if not 0 <= tid < suite.n_tasks:
+                raise ValueError(f"task-id must be in 0..{suite.n_tasks - 1}, got {tid}")
+        self.n_tasks = len(self._task_ids)
+
+    def get_task(self, index):
+        return self._suite.get_task(self._task_ids[index])
+
+    def get_task_init_states(self, index):
+        return self._suite.get_task_init_states(self._task_ids[index])
+
+    def __getattr__(self, name):
+        return getattr(self._suite, name)
 
 
 class _SingleTaskSuite:
@@ -123,20 +178,50 @@ class _SingleTaskSuite:
         return getattr(self._suite, name)
 
 
+def _resolve_libero_plus_selection(args, suites):
+    classification = load_task_classification(WORKSPACE)
+    if args.task_id is not None:
+        suite_name = suites[0]
+        entries = classification.get(suite_name)
+        if not entries:
+            raise ValueError(f"Suite {suite_name!r} not found in LIBERO-Plus task_classification.json")
+        if not 0 <= args.task_id < len(entries):
+            raise ValueError(f"task-id must be in 0..{len(entries) - 1} for {suite_name}, got {args.task_id}")
+        return {suite_name: [entries[args.task_id]]}, normalize_perturbations(None)
+
+    normalized_perts = normalize_perturbations(args.perturbations)
+    selected = select_libero_plus_tasks(
+        classification,
+        suites,
+        perturbations=normalized_perts,
+        sample_per_category=args.sample_per_category,
+        seed=args.seed,
+    )
+    return selected, normalized_perts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="Policy server host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Policy server port (default: 8000)")
+    parser.add_argument("--benchmark", choices=list(BENCHMARK_CHOICES), default="libero",
+                        help="Benchmark variant to evaluate (default: %(default)s)")
     parser.add_argument("--suite", choices=["libero_spatial", "libero_object", "libero_goal", "libero_10"],
                         default=None, help="Single LIBERO suite to evaluate (default: libero_spatial)")
     parser.add_argument("--suites", nargs="+", choices=["libero_spatial", "libero_object", "libero_goal", "libero_10"],
                         default=None, help="Multiple LIBERO suites to run in one shared worker pool")
+    parser.add_argument("--perturbations", nargs="+", default=None,
+                        help="LIBERO-Plus perturbation dimensions to evaluate (only with --benchmark libero_plus)")
+    parser.add_argument("--sample-per-category", type=int, default=None,
+                        help="Deterministic per-suite task sample count for each LIBERO-Plus perturbation category")
+    parser.add_argument("--prompt-mode", choices=list(PROMPT_MODE_CHOICES), default="raw",
+                        help="LIBERO-Plus task prompt mode: raw task.language or clean BDDL instruction (default: %(default)s)")
     parser.add_argument("--schedule", choices=["lpt", "fifo"], default=None,
                         help="Shard dispatch schedule (default: fifo for --suite, lpt for --suites)")
-    parser.add_argument("--trials", type=int, default=50,
-                        help="Rollouts per task using the first N official initial states (default: %(default)s)")
+    parser.add_argument("--trials", type=int, default=None,
+                        help="Rollouts per task using the first N official initial states (default: 50 for libero, 1 for libero_plus)")
     parser.add_argument("--task-id", type=int, default=None,
-                        help="Optional single task index within the suite (default: evaluate all 10 tasks)")
+                        help="Optional single task index within the suite (default: evaluate all tasks)")
     parser.add_argument("--workers", type=int, default=1,
                         help="Persistent worker processes for shard-parallel evaluation (default: %(default)s)")
     parser.add_argument("--shard-trials", type=int, default=None,
@@ -152,6 +237,21 @@ def main():
     parser.add_argument("--output-dir", type=Path,
                         help="Optionally keep evaluation videos and report; otherwise use temporary files")
     args = parser.parse_args()
+    if args.trials is None:
+        args.trials = 1 if args.benchmark == "libero_plus" else 50
+    if args.benchmark != "libero_plus":
+        if args.perturbations is not None:
+            parser.error("--perturbations requires --benchmark libero_plus")
+        if args.sample_per_category is not None:
+            parser.error("--sample-per-category requires --benchmark libero_plus")
+    else:
+        if args.perturbations is not None:
+            try:
+                normalize_perturbations(args.perturbations)
+            except ValueError as error:
+                parser.error(str(error))
+        if args.sample_per_category is not None and args.sample_per_category < 1:
+            parser.error("--sample-per-category must be >= 1")
     if args.suite is not None and args.suites is not None:
         parser.error("--suite and --suites cannot be used together")
     if args.suites is not None:
@@ -162,9 +262,13 @@ def main():
     else:
         if args.suite is None:
             args.suite = "libero_spatial"
+    if args.benchmark == "libero_plus" and args.task_id is not None and (
+        args.perturbations is not None or args.sample_per_category is not None
+    ):
+        parser.error("--task-id cannot be used with --perturbations or --sample-per-category")
     if not 1 <= args.trials <= 50 or not 1 <= args.port <= 65535 or (args.task_id is not None and args.task_id < 0):
         parser.error("trials must be 1..50; port 1..65535; task-id >= 0")
-    if args.task_id is not None and args.task_id >= SUITE_TASK_COUNTS[args.suite]:
+    if args.benchmark == "libero" and args.task_id is not None and args.task_id >= SUITE_TASK_COUNTS[args.suite]:
         parser.error(f"task-id must be < {SUITE_TASK_COUNTS[args.suite]} for {args.suite}")
     if args.workers < 1:
         parser.error("workers must be >= 1")
@@ -228,49 +332,106 @@ def _resolve_shard_trials(task_id, num_tasks, trials, workers, shard_trials):
     return max(1, min(10, (num_tasks * trials + workers * 2 - 1) // (workers * 2)))
 
 
-def build_shards(suite, task_id, trials, workers, shard_trials=None, schedule="fifo"):
+def build_shards(suite, task_id, trials, workers, shard_trials=None, schedule="fifo", task_specs=None, benchmark="libero"):
     """Build deterministic (task_id, trial_indices) work shards."""
-    task_ids = [task_id] if task_id is not None else list(range(SUITE_TASK_COUNTS[suite]))
-    step = _resolve_shard_trials(task_id, len(task_ids), trials, workers, shard_trials)
+    if task_specs is None:
+        task_entries = [
+            {"task_id": tid, "category": None, "difficulty_level": None, "name": None}
+            for tid in ([task_id] if task_id is not None else list(range(SUITE_TASK_COUNTS[suite])))
+        ]
+    else:
+        task_entries = list(task_specs)
+
+    step = _resolve_shard_trials(task_id, len(task_entries), trials, workers, shard_trials)
     shards = []
-    for tid in task_ids:
+    for entry in task_entries:
+        tid = int(entry["task_id"])
         for start in range(0, trials, step):
             indices = list(range(start, min(start + step, trials)))
             shard_id = f"task_{tid:02d}_trials_{indices[0]:02d}_{indices[-1]:02d}"
-            shards.append({
+            shard = {
                 "shard_id": shard_id,
                 "global_shard_id": shard_id,
                 "suite": suite,
                 "task_id": tid,
                 "trial_indices": indices,
-            })
+            }
+            if benchmark == "libero_plus":
+                noise_mult = sensor_noise_weight_multiplier(entry.get("category"), entry.get("name", ""))
+                shard.update({
+                    "benchmark": "libero_plus",
+                    "perturbation": entry.get("category"),
+                    "difficulty_level": entry.get("difficulty_level"),
+                    "task_name": entry.get("name"),
+                    "_lpt_weight": len(indices) * noise_mult,
+                })
+            shards.append(shard)
     if schedule == "lpt":
-        shards.sort(key=lambda item: (-len(item["trial_indices"]), item["task_id"], item["trial_indices"][0]))
+        shards.sort(
+            key=lambda item: (
+                -item.get("_lpt_weight", len(item["trial_indices"])),
+                item["task_id"],
+                item["trial_indices"][0],
+            )
+        )
+    for item in shards:
+        item.pop("_lpt_weight", None)
     return shards, step
 
 
-def build_multi_suite_shards(suites, trials, workers, shard_trials=None, schedule="lpt"):
+def build_multi_suite_shards(
+    suites,
+    trials,
+    workers,
+    shard_trials=None,
+    schedule="lpt",
+    selected_tasks_by_suite=None,
+    benchmark="libero",
+):
     """Build cross-suite work shards with optional longest-processing-time-first (LPT) ordering."""
-    total_tasks = sum(SUITE_TASK_COUNTS[suite] for suite in suites)
+    if selected_tasks_by_suite is None:
+        suite_entries_map = {
+            suite: [
+                {"task_id": tid, "category": None, "difficulty_level": None, "name": None}
+                for tid in range(SUITE_TASK_COUNTS[suite])
+            ]
+            for suite in suites
+        }
+    else:
+        suite_entries_map = {suite: list(selected_tasks_by_suite[suite]) for suite in suites}
+
+    total_tasks = sum(len(suite_entries_map[suite]) for suite in suites)
     step = _resolve_shard_trials(None, total_tasks, trials, workers, shard_trials)
     shards = []
     for suite_idx, suite in enumerate(suites):
-        for tid in range(SUITE_TASK_COUNTS[suite]):
+        suite_weight = SUITE_LPT_WEIGHTS.get(suite, 0)
+        for entry in suite_entries_map[suite]:
+            tid = int(entry["task_id"])
             for start in range(0, trials, step):
                 indices = list(range(start, min(start + step, trials)))
                 shard_id = f"task_{tid:02d}_trials_{indices[0]:02d}_{indices[-1]:02d}"
-                shards.append({
+                shard = {
                     "shard_id": shard_id,
                     "global_shard_id": f"{suite}/{shard_id}",
                     "suite": suite,
                     "_suite_idx": suite_idx,
                     "task_id": tid,
                     "trial_indices": indices,
-                })
+                }
+                if benchmark == "libero_plus":
+                    noise_mult = sensor_noise_weight_multiplier(entry.get("category"), entry.get("name", ""))
+                    shard.update({
+                        "benchmark": "libero_plus",
+                        "perturbation": entry.get("category"),
+                        "difficulty_level": entry.get("difficulty_level"),
+                        "task_name": entry.get("name"),
+                        "_lpt_weight": suite_weight * len(indices) * noise_mult,
+                    })
+                shards.append(shard)
     if schedule == "lpt":
         shards.sort(
             key=lambda item: (
-                -SUITE_LPT_WEIGHTS.get(item["suite"], 0),
+                -item.get("_lpt_weight", SUITE_LPT_WEIGHTS.get(item["suite"], 0)),
                 -len(item["trial_indices"]),
                 item["_suite_idx"],
                 item["task_id"],
@@ -279,14 +440,15 @@ def build_multi_suite_shards(suites, trials, workers, shard_trials=None, schedul
         )
     for item in shards:
         item.pop("_suite_idx", None)
+        item.pop("_lpt_weight", None)
     return shards, step
 
 
-def _is_valid_resumed_shard(data, shard, suite, seed):
+def _is_valid_resumed_shard(data, shard, suite, seed, benchmark="libero", prompt_mode="raw"):
     if not isinstance(data, dict):
         return False
     expected_len = len(shard["trial_indices"])
-    return (
+    base_ok = (
         data.get("status") == "PASS"
         and data.get("shard_id") == shard["shard_id"]
         and data.get("suite") == suite
@@ -295,6 +457,15 @@ def _is_valid_resumed_shard(data, shard, suite, seed):
         and data.get("trial_indices") == shard["trial_indices"]
         and data.get("episodes_completed") == expected_len
     )
+    if not base_ok:
+        return False
+    if benchmark == "libero_plus":
+        return (
+            data.get("benchmark") == "libero_plus"
+            and data.get("prompt_mode", "raw") == prompt_mode
+            and data.get("perturbation") == shard.get("perturbation")
+        )
+    return True
 
 
 def _atomic_write_json(path, payload):
@@ -305,8 +476,10 @@ def _atomic_write_json(path, payload):
     os.replace(str(tmp), str(target))
 
 
-def _build_worker_env(render_backend):
+def _build_worker_env(render_backend, benchmark="libero"):
     child_env = os.environ.copy()
+    if benchmark == "libero_plus":
+        child_env = magick_runtime_env(WORKSPACE, child_env)
     child_env["OMP_NUM_THREADS"] = "1"
     child_env["LP_NUM_THREADS"] = "1"
     child_env["OPENBLAS_NUM_THREADS"] = "1"
@@ -319,7 +492,7 @@ def _build_worker_env(render_backend):
     return child_env
 
 
-def _load_resumed_and_pending_shards(shards, shard_path_fn, seed, resume):
+def _load_resumed_and_pending_shards(shards, shard_path_fn, seed, resume, benchmark="libero", prompt_mode="raw"):
     shard_reports = {}
     resumed_keys = []
     pending_shards = []
@@ -331,7 +504,9 @@ def _load_resumed_and_pending_shards(shards, shard_path_fn, seed, resume):
                 existing = json.loads(shard_path.read_text(encoding="utf-8"))
             except ValueError:
                 existing = None
-            if _is_valid_resumed_shard(existing, shard, shard["suite"], seed):
+            if _is_valid_resumed_shard(
+                existing, shard, shard["suite"], seed, benchmark=benchmark, prompt_mode=prompt_mode
+            ):
                 shard_reports[key] = existing
                 resumed_keys.append(key)
                 continue
@@ -353,7 +528,11 @@ def _execute_shard_pool(
     effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
     if effective_workers <= 0:
         return []
-    child_env = _build_worker_env(args.render_backend)
+    benchmark = getattr(args, "benchmark", "libero") or "libero"
+    prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    child_env = _build_worker_env(args.render_backend) if benchmark == "libero" else _build_worker_env(
+        args.render_backend, benchmark=benchmark
+    )
     active_lock = threading.Lock()
     active_procs = {}
     results_lock = threading.Lock()
@@ -373,6 +552,8 @@ def _execute_shard_pool(
             "--render-backend", args.render_backend,
             "--log-file", str(log_path),
         ]
+        if benchmark != "libero":
+            cmd.extend(["--benchmark", benchmark, "--prompt-mode", prompt_mode])
         proc = subprocess.Popen(
             cmd,
             cwd=str(WORKSPACE),
@@ -406,6 +587,14 @@ def _execute_shard_pool(
                     "video_dir": str(video_dir),
                     "shard_result_path": str(shard_path),
                 }
+                if benchmark == "libero_plus":
+                    task_payload.update({
+                        "benchmark": benchmark,
+                        "prompt_mode": prompt_mode,
+                        "perturbation": shard.get("perturbation"),
+                        "difficulty_level": shard.get("difficulty_level"),
+                        "task_name": shard.get("task_name"),
+                    })
                 dispatched_at = time.monotonic()
                 proc.stdin.write(json.dumps(task_payload) + "\n")
                 proc.stdin.flush()
@@ -507,6 +696,9 @@ def _aggregate_shards(shards, shard_reports, resumed_count, executed_count, effe
         tid = shard["task_id"]
         bucket = task_buckets.setdefault(tid, {
             "task_id": tid,
+            "perturbation": shard.get("perturbation"),
+            "difficulty_level": shard.get("difficulty_level"),
+            "task_name": shard.get("task_name"),
             "episodes_completed": 0,
             "episodes_succeeded": 0,
             "elapsed_seconds": 0.0,
@@ -546,6 +738,10 @@ def _aggregate_shards(shards, shard_reports, resumed_count, executed_count, effe
             "elapsed_seconds": bucket["elapsed_seconds"],
             "rpc_timing": summarize_rpc_samples(bucket["rpc_samples"]),
         }
+        if bucket.get("perturbation") is not None:
+            entry["perturbation"] = bucket["perturbation"]
+            entry["difficulty_level"] = bucket.get("difficulty_level")
+            entry["task_name"] = bucket.get("task_name")
         if bucket["errors"]:
             entry["error"] = "; ".join(bucket["errors"])
         task_results.append(entry)
@@ -560,10 +756,58 @@ def _aggregate_shards(shards, shard_reports, resumed_count, executed_count, effe
     return task_results, all_rpc_samples, failed_shards, stage_totals, shards_summary
 
 
+def _validate_resume_manifest(
+    existing_manifest,
+    base_pairs,
+    current_pipeline,
+    requested_shard_trials,
+    *,
+    benchmark="libero",
+    prompt_mode="raw",
+    normalized_perts=None,
+    sample_per_category=None,
+    task_id=None,
+):
+    for key, value in base_pairs:
+        if existing_manifest.get(key) != value:
+            raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
+    if benchmark == "libero_plus" or "benchmark" in existing_manifest:
+        recorded_benchmark = existing_manifest.get("benchmark", "libero")
+        if recorded_benchmark != benchmark:
+            raise ValueError(f"Resume configuration differs for benchmark: {recorded_benchmark} != {benchmark}")
+    if benchmark == "libero_plus":
+        for key, value in (
+            ("prompt_mode", prompt_mode),
+            ("perturbations", normalized_perts if task_id is None else None),
+            ("sample_per_category", sample_per_category),
+        ):
+            if existing_manifest.get(key) != value:
+                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
+    recorded_pipeline = existing_manifest.get("pipeline_identity")
+    if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
+        raise ValueError("Resume server metadata differs from original evaluation")
+    recorded_shard_trials = existing_manifest.get("shard_trials")
+    if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
+        requested_shard_trials = recorded_shard_trials
+    elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
+        raise ValueError(
+            f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
+        )
+    return requested_shard_trials
+
+
 def run_pooled_evaluation(args, output):
     logging.basicConfig(level=logging.INFO, force=True)
     metadata = read_server_metadata(args.host, args.port)
     started = time.monotonic()
+
+    benchmark = getattr(args, "benchmark", "libero") or "libero"
+    prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    sample_per_category = getattr(args, "sample_per_category", None)
+    selected_tasks = None
+    normalized_perts = None
+    if benchmark == "libero_plus":
+        selected_tasks, normalized_perts = _resolve_libero_plus_selection(args, [args.suite])
 
     shards_dir = output / "shards"
     workers_dir = output / "workers"
@@ -575,29 +819,42 @@ def run_pooled_evaluation(args, output):
     effective_schedule = args.schedule or "fifo"
     if args.resume and manifest_path.is_file():
         existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for key, value in (
-            ("suite", args.suite),
-            ("task_id", args.task_id),
-            ("trials_per_task", args.trials),
-            ("seed", args.seed),
-        ):
-            if existing_manifest.get(key) != value:
-                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
-        recorded_pipeline = existing_manifest.get("pipeline_identity")
-        current_pipeline = metadata.get("pipeline")
-        if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
-            raise ValueError("Resume server metadata differs from original evaluation")
-        recorded_shard_trials = existing_manifest.get("shard_trials")
-        if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
-            requested_shard_trials = recorded_shard_trials
-        elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
-            raise ValueError(
-                f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
-            )
+        requested_shard_trials = _validate_resume_manifest(
+            existing_manifest,
+            (
+                ("suite", args.suite),
+                ("task_id", args.task_id),
+                ("trials_per_task", args.trials),
+                ("seed", args.seed),
+            ),
+            metadata.get("pipeline"),
+            requested_shard_trials,
+            benchmark=benchmark,
+            prompt_mode=prompt_mode,
+            normalized_perts=normalized_perts,
+            sample_per_category=sample_per_category,
+            task_id=args.task_id,
+        )
 
-    shards, effective_shard_trials = build_shards(
-        args.suite, args.task_id, args.trials, args.workers, requested_shard_trials, schedule=effective_schedule
-    )
+    if benchmark == "libero_plus":
+        suite_specs = selected_tasks[args.suite]
+        shards, effective_shard_trials = build_shards(
+            args.suite,
+            args.task_id,
+            args.trials,
+            args.workers,
+            requested_shard_trials,
+            schedule=effective_schedule,
+            task_specs=suite_specs,
+            benchmark="libero_plus",
+        )
+        expected_task_count = len(suite_specs)
+    else:
+        shards, effective_shard_trials = build_shards(
+            args.suite, args.task_id, args.trials, args.workers, requested_shard_trials, schedule=effective_schedule
+        )
+        expected_task_count = 1 if args.task_id is not None else SUITE_TASK_COUNTS[args.suite]
+
     if not manifest_path.is_file():
         manifest_payload = {
             "suite": args.suite,
@@ -607,6 +864,13 @@ def run_pooled_evaluation(args, output):
             "shard_trials": effective_shard_trials,
             "pipeline_identity": metadata.get("pipeline"),
         }
+        if benchmark == "libero_plus":
+            manifest_payload.update({
+                "benchmark": "libero_plus",
+                "prompt_mode": prompt_mode,
+                "perturbations": normalized_perts if args.task_id is None else None,
+                "sample_per_category": sample_per_category,
+            })
         manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
 
     shard_path_fn = lambda s: shards_dir / f"{s['shard_id']}.json"
@@ -614,7 +878,7 @@ def run_pooled_evaluation(args, output):
     videos_out_dir_fn = lambda _s: output / "videos"
 
     shard_reports, resumed_ids, pending_shards = _load_resumed_and_pending_shards(
-        shards, shard_path_fn, args.seed, args.resume
+        shards, shard_path_fn, args.seed, args.resume, benchmark=benchmark, prompt_mode=prompt_mode
     )
     effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
     report = {
@@ -632,6 +896,13 @@ def run_pooled_evaluation(args, output):
         "resume": args.resume,
         "output_dir": str(output) if args.output_dir is not None else None,
     }
+    if benchmark == "libero_plus":
+        report.update({
+            "benchmark": "libero_plus",
+            "prompt_mode": prompt_mode,
+            "perturbations": normalized_perts if args.task_id is None else None,
+            "sample_per_category": sample_per_category,
+        })
 
     executed_ids = []
     try:
@@ -652,6 +923,9 @@ def run_pooled_evaluation(args, output):
         raw_elapsed = time.monotonic() - started
         elapsed = round(raw_elapsed, 3)
         report["tasks"] = task_results
+        if benchmark == "libero_plus":
+            ordered_reports = [shard_reports[s["global_shard_id"]] for s in shards if s["global_shard_id"] in shard_reports]
+            report["perturbation_results"] = summarize_by_perturbation(ordered_reports)
         report["elapsed_seconds"] = elapsed
         report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
         if stage_totals:
@@ -664,7 +938,7 @@ def run_pooled_evaluation(args, output):
 
         total_episodes = sum(item["episodes_completed"] for item in task_results)
         total_succeeded = sum(item["episodes_succeeded"] for item in task_results)
-        expected_total = (1 if args.task_id is not None else SUITE_TASK_COUNTS[args.suite]) * args.trials
+        expected_total = expected_task_count * args.trials
         if total_episodes != expected_total:
             raise RuntimeError(f"Expected {expected_total} completed episodes, got {total_episodes}")
         episodes_per_min = round(total_episodes / (raw_elapsed / 60.0), 3) if raw_elapsed > 0 else None
@@ -690,6 +964,14 @@ def run_multi_suite_evaluation(args, output):
 
     suites = list(args.suites)
     effective_schedule = args.schedule or "lpt"
+    benchmark = getattr(args, "benchmark", "libero") or "libero"
+    prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    sample_per_category = getattr(args, "sample_per_category", None)
+    selected_tasks = None
+    normalized_perts = None
+    if benchmark == "libero_plus":
+        selected_tasks, normalized_perts = _resolve_libero_plus_selection(args, suites)
+
     workers_dir = output / "workers"
     workers_dir.mkdir(parents=True, exist_ok=True)
     for suite in suites:
@@ -699,29 +981,36 @@ def run_multi_suite_evaluation(args, output):
     requested_shard_trials = args.shard_trials
     if args.resume and manifest_path.is_file():
         existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for key, value in (
-            ("suites", suites),
-            ("trials_per_task", args.trials),
-            ("seed", args.seed),
-            ("schedule", effective_schedule),
-        ):
-            if existing_manifest.get(key) != value:
-                raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
-        recorded_pipeline = existing_manifest.get("pipeline_identity")
-        current_pipeline = metadata.get("pipeline")
-        if (recorded_pipeline is not None or current_pipeline is not None) and recorded_pipeline != current_pipeline:
-            raise ValueError("Resume server metadata differs from original evaluation")
-        recorded_shard_trials = existing_manifest.get("shard_trials")
-        if requested_shard_trials is None and isinstance(recorded_shard_trials, int):
-            requested_shard_trials = recorded_shard_trials
-        elif requested_shard_trials is not None and recorded_shard_trials != requested_shard_trials:
-            raise ValueError(
-                f"Resume shard-trials differs: {recorded_shard_trials} != {requested_shard_trials}"
-            )
+        requested_shard_trials = _validate_resume_manifest(
+            existing_manifest,
+            (
+                ("suites", suites),
+                ("trials_per_task", args.trials),
+                ("seed", args.seed),
+                ("schedule", effective_schedule),
+            ),
+            metadata.get("pipeline"),
+            requested_shard_trials,
+            benchmark=benchmark,
+            prompt_mode=prompt_mode,
+            normalized_perts=normalized_perts,
+            sample_per_category=sample_per_category,
+        )
 
-    shards, effective_shard_trials = build_multi_suite_shards(
-        suites, args.trials, args.workers, requested_shard_trials, schedule=effective_schedule
-    )
+    if benchmark == "libero_plus":
+        shards, effective_shard_trials = build_multi_suite_shards(
+            suites,
+            args.trials,
+            args.workers,
+            requested_shard_trials,
+            schedule=effective_schedule,
+            selected_tasks_by_suite=selected_tasks,
+            benchmark="libero_plus",
+        )
+    else:
+        shards, effective_shard_trials = build_multi_suite_shards(
+            suites, args.trials, args.workers, requested_shard_trials, schedule=effective_schedule
+        )
     if not manifest_path.is_file():
         manifest_payload = {
             "suites": suites,
@@ -731,6 +1020,13 @@ def run_multi_suite_evaluation(args, output):
             "shard_trials": effective_shard_trials,
             "pipeline_identity": metadata.get("pipeline"),
         }
+        if benchmark == "libero_plus":
+            manifest_payload.update({
+                "benchmark": "libero_plus",
+                "prompt_mode": prompt_mode,
+                "perturbations": normalized_perts,
+                "sample_per_category": sample_per_category,
+            })
         manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
 
     shard_path_fn = lambda s: output / s["suite"] / "shards" / f"{s['shard_id']}.json"
@@ -738,7 +1034,7 @@ def run_multi_suite_evaluation(args, output):
     videos_out_dir_fn = lambda s: output / s["suite"] / "videos"
 
     shard_reports, resumed_keys, pending_shards = _load_resumed_and_pending_shards(
-        shards, shard_path_fn, args.seed, args.resume
+        shards, shard_path_fn, args.seed, args.resume, benchmark=benchmark, prompt_mode=prompt_mode
     )
     resumed_set = set(resumed_keys)
     effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
@@ -758,6 +1054,13 @@ def run_multi_suite_evaluation(args, output):
         "resume": args.resume,
         "output_dir": str(output) if args.output_dir is not None else None,
     }
+    if benchmark == "libero_plus":
+        root_report.update({
+            "benchmark": "libero_plus",
+            "prompt_mode": prompt_mode,
+            "perturbations": normalized_perts,
+            "sample_per_category": sample_per_category,
+        })
 
     executed_keys = []
     shard_spans = {}
@@ -803,7 +1106,9 @@ def run_multi_suite_evaluation(args, output):
             suite_elapsed = round(suite_span_raw, 3)
             suite_completed = sum(item["episodes_completed"] for item in task_results)
             suite_succeeded = sum(item["episodes_succeeded"] for item in task_results)
-            suite_expected = SUITE_TASK_COUNTS[suite] * args.trials
+            suite_expected = (
+                len(selected_tasks[suite]) if benchmark == "libero_plus" else SUITE_TASK_COUNTS[suite]
+            ) * args.trials
             suite_ok = not suite_failed and suite_completed == suite_expected
             suite_rpc_timing = summarize_rpc_samples(suite_rpc_samples)
             suite_epm = round(suite_completed / (suite_span_raw / 60.0), 3) if suite_span_raw > 0 else None
@@ -833,6 +1138,15 @@ def run_multi_suite_evaluation(args, output):
                 "task_success_rate": (suite_succeeded / suite_completed) if suite_completed > 0 else None,
                 "episodes_per_min": suite_epm,
             }
+            if benchmark == "libero_plus":
+                suite_ordered_reports = [
+                    shard_reports[s["global_shard_id"]]
+                    for s in suite_shards
+                    if s["global_shard_id"] in shard_reports
+                ]
+                suite_report["benchmark"] = "libero_plus"
+                suite_report["prompt_mode"] = prompt_mode
+                suite_report["perturbation_results"] = summarize_by_perturbation(suite_ordered_reports)
             if suite_stages:
                 suite_report["stage_timing"] = suite_stages
                 for stage_key, stage_val in suite_stages.items():
@@ -858,6 +1172,11 @@ def run_multi_suite_evaluation(args, output):
             suite_results[suite] = suite_summary_entry
 
         root_report["suite_results"] = suite_results
+        if benchmark == "libero_plus":
+            ordered_reports = [
+                shard_reports[s["global_shard_id"]] for s in shards if s["global_shard_id"] in shard_reports
+            ]
+            root_report["perturbation_results"] = summarize_by_perturbation(ordered_reports)
         root_report["elapsed_seconds"] = pool_elapsed
         root_report["rpc_timing"] = summarize_rpc_samples(all_rpc_samples)
         if total_stage_totals:
@@ -874,7 +1193,11 @@ def run_multi_suite_evaluation(args, output):
             detail = worker_errors[0] if worker_errors else f"Failed shards: {all_failed_shards}"
             raise RuntimeError(f"Multi-suite pooled LIBERO evaluation failed: {detail}")
 
-        expected_total = sum(SUITE_TASK_COUNTS[suite] for suite in suites) * args.trials
+        expected_total = (
+            sum(len(selected_tasks[suite]) for suite in suites)
+            if benchmark == "libero_plus"
+            else sum(SUITE_TASK_COUNTS[suite] for suite in suites)
+        ) * args.trials
         if total_episodes != expected_total:
             raise RuntimeError(f"Expected {expected_total} completed episodes, got {total_episodes}")
         episodes_per_min = round(total_episodes / (raw_elapsed / 60.0), 3) if raw_elapsed > 0 else None
@@ -900,13 +1223,25 @@ def run_multi_suite_evaluation(args, output):
 
 
 def run_evaluation(args, output):
-    prepare_simulation(args.render_backend)
+    benchmark = getattr(args, "benchmark", "libero") or "libero"
+    prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    sample_per_category = getattr(args, "sample_per_category", None)
+    selected_specs = None
+    normalized_perts = None
+    if benchmark == "libero_plus":
+        selected_tasks, normalized_perts = _resolve_libero_plus_selection(args, [args.suite])
+        selected_specs = selected_tasks[args.suite]
+        prepare_simulation(args.render_backend, benchmark="libero_plus")
+        expected_episodes = len(selected_specs) * args.trials
+    else:
+        prepare_simulation(args.render_backend)
+        expected_episodes = (1 if args.task_id is not None else SUITE_TASK_COUNTS[args.suite]) * args.trials
+
     logging.basicConfig(level=logging.INFO, force=True)
     metadata = read_server_metadata(args.host, args.port)
     capture = EvaluationLog()
     logging.getLogger().addHandler(capture)
     started = time.monotonic()
-    expected_episodes = (1 if args.task_id is not None else 10) * args.trials
     report = {
         "status": "FAIL",
         "host": args.host,
@@ -921,6 +1256,14 @@ def run_evaluation(args, output):
         "no_videos": args.no_videos,
         "output_dir": str(output) if args.output_dir is not None else None,
     }
+    if benchmark == "libero_plus":
+        report.update({
+            "benchmark": "libero_plus",
+            "prompt_mode": prompt_mode,
+            "perturbations": normalized_perts if args.task_id is None else None,
+            "sample_per_category": sample_per_category,
+            "selected_tasks": len(selected_specs),
+        })
     try:
         path = WORKSPACE / "openpi/examples/libero/main.py"
         spec = importlib.util.spec_from_file_location("_pipeline_libero_evaluator", path)
@@ -937,7 +1280,33 @@ def run_evaluation(args, output):
         )
         rpc_samples = []
         with contextlib.ExitStack() as stack:
-            if args.task_id is not None:
+            if benchmark == "libero_plus":
+                real_get_benchmark_dict = official.benchmark.get_benchmark_dict
+                selected_task_ids = [int(item["task_id"]) for item in selected_specs]
+
+                def selected_benchmark_dict():
+                    original = real_get_benchmark_dict()
+                    factory = original[args.suite]
+                    return {**original, args.suite: lambda: _SelectedTasksSuite(factory(), selected_task_ids)}
+
+                stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", selected_benchmark_dict))
+                if hasattr(official, "OffScreenRenderEnv"):
+                    real_offscreen_env = official.OffScreenRenderEnv
+
+                    def compatible_offscreen_env(*env_args, **env_kwargs):
+                        clean_args, clean_kwargs = patch_libero_plus_env_args(env_args, env_kwargs)
+                        return real_offscreen_env(*clean_args, **clean_kwargs)
+
+                    stack.enter_context(patch.object(official, "OffScreenRenderEnv", compatible_offscreen_env))
+                if prompt_mode == "clean" and hasattr(official, "_get_libero_env"):
+                    real_get_env = official._get_libero_env
+
+                    def clean_prompt_get_env(*env_args, **env_kwargs):
+                        env, desc = real_get_env(*env_args, **env_kwargs)
+                        return env, extract_clean_prompt(env, desc)
+
+                    stack.enter_context(patch.object(official, "_get_libero_env", clean_prompt_get_env))
+            elif args.task_id is not None:
                 real_get_benchmark_dict = official.benchmark.get_benchmark_dict
 
                 def filtered_benchmark_dict():
@@ -948,6 +1317,13 @@ def run_evaluation(args, output):
                 stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", filtered_benchmark_dict))
             if args.no_videos and hasattr(official, "imageio"):
                 stack.enter_context(patch.object(official.imageio, "mimwrite", lambda *a, **kw: None))
+            elif benchmark == "libero_plus" and hasattr(official, "imageio") and hasattr(official.imageio, "mimwrite"):
+                real_mimwrite = official.imageio.mimwrite
+
+                def bounded_mimwrite(uri, *m_args, **m_kwargs):
+                    return real_mimwrite(clamp_video_path(uri), *m_args, **m_kwargs)
+
+                stack.enter_context(patch.object(official.imageio, "mimwrite", bounded_mimwrite))
             if (hasattr(official, "_websocket_client_policy")
                     and hasattr(official._websocket_client_policy, "WebsocketClientPolicy")):
                 real_client_cls = official._websocket_client_policy.WebsocketClientPolicy
