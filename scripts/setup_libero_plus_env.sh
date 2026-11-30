@@ -40,7 +40,7 @@ EXPECTED_OPENPI_COMMIT="215abfb217dbac7d5f1273282331b9b1866c0479"
 LIBERO_PLUS_REPO_URL="https://github.com/sylvestf/LIBERO-plus"
 LIBERO_PLUS_COMMIT="4976dc30028e805ff8094b55501d532c48fec182"
 LIBERO_PLUS_TARBALL_URL="https://codeload.github.com/sylvestf/LIBERO-plus/tar.gz/${LIBERO_PLUS_COMMIT}"
-ASSETS_ZIP_URL="https://huggingface.co/datasets/Sylvest/LIBERO-plus/resolve/main/assets.zip"
+ASSETS_ZIP_URL="${HF_ENDPOINT:-https://huggingface.co}/datasets/Sylvest/LIBERO-plus/resolve/main/assets.zip"
 ASSETS_ZIP_EXPECTED_BYTES=6395849578
 ASSETS_STRIP_PREFIX="inspire/hdd/project/embodied-multimodality/public/syfei/libero_new/release/dataset/LIBERO-plus-0/assets/"
 
@@ -126,13 +126,26 @@ import os
 import sys
 import time
 import urllib.request
+import zipfile
 
 url, dst, expected_str = sys.argv[1], sys.argv[2], sys.argv[3]
 expected = int(expected_str)
 
-if os.path.exists(dst) and os.path.getsize(dst) == expected:
-    print(f"Reusing cached {dst} ({expected} bytes)", flush=True)
-    sys.exit(0)
+def is_valid_zip(path, expected_bytes):
+    if not os.path.exists(path) or os.path.getsize(path) != expected_bytes:
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return len(zf.infolist()) > 0
+    except Exception:
+        return False
+
+if os.path.exists(dst):
+    if is_valid_zip(dst, expected):
+        print(f"Reusing cached {dst} ({expected} bytes)", flush=True)
+        sys.exit(0)
+    print(f"Removing incomplete/corrupt cached {dst}", flush=True)
+    os.remove(dst)
 
 req = urllib.request.Request(url, method="HEAD")
 with urllib.request.urlopen(req, timeout=30) as resp:
@@ -146,18 +159,34 @@ part_path = dst + ".part"
 num_workers = 8 if "bytes" in accept_ranges.lower() else 1
 
 if num_workers == 1:
-    with urllib.request.urlopen(url, timeout=120) as resp, open(part_path, "wb") as out:
-        copied = 0
-        last_report = time.monotonic()
-        while True:
-            chunk = resp.read(4 * 1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            copied += len(chunk)
-            if time.monotonic() - last_report >= 10:
-                print(f"Downloaded {copied / (1024**3):.2f} / {total / (1024**3):.2f} GiB", flush=True)
+    copied = 0
+    for attempt in range(25):
+        try:
+            mode = "ab" if copied > 0 else "wb"
+            headers = {"Range": f"bytes={copied}-{total - 1}"} if copied > 0 else {}
+            r = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(r, timeout=120) as resp, open(part_path, mode) as out:
                 last_report = time.monotonic()
+                while copied < total:
+                    chunk = resp.read(min(4 * 1024 * 1024, total - copied))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    copied += len(chunk)
+                    if time.monotonic() - last_report >= 10:
+                        pct = 100.0 * copied / total
+                        print(f"Downloaded {copied / (1024**3):.2f} / {total / (1024**3):.2f} GiB ({pct:.1f}%)", flush=True)
+                        last_report = time.monotonic()
+            if copied == total:
+                break
+            raise EOFError(f"Stream closed early at {copied}/{total}")
+        except Exception as exc:
+            if attempt == 24:
+                raise
+            print(f"Retrying single-stream download ({attempt + 1}/25) at {copied}/{total}: {exc}", flush=True)
+            time.sleep(min(10, 2 ** min(attempt, 4)))
+    if copied != total:
+        raise SystemExit(f"Single-stream size mismatch: {copied} != {total}")
 else:
     chunk_size = (total + num_workers - 1) // num_workers
     with open(part_path, "wb") as f:
@@ -169,25 +198,38 @@ else:
         end = min(total - 1, (idx + 1) * chunk_size - 1)
         if start > end:
             return
-        for attempt in range(5):
+        expected_len = end - start + 1
+        for attempt in range(25):
             try:
-                offset = start + progress[idx]
-                if offset > end:
-                    return
-                r = urllib.request.Request(url, headers={"Range": f"bytes={offset}-{end}"})
-                with urllib.request.urlopen(r, timeout=60) as resp, open(part_path, "r+b") as out:
-                    out.seek(offset)
-                    while True:
-                        buf = resp.read(2 * 1024 * 1024)
-                        if not buf:
-                            break
-                        out.write(buf)
-                        progress[idx] += len(buf)
+                while progress[idx] < expected_len:
+                    offset = start + progress[idx]
+                    r = urllib.request.Request(url, headers={"Range": f"bytes={offset}-{end}"})
+                    with urllib.request.urlopen(r, timeout=60) as resp, open(part_path, "r+b") as out:
+                        if resp.status != 206:
+                            raise RuntimeError(f"Slice {idx} expected HTTP 206 for Range, got {resp.status}")
+                        out.seek(offset)
+                        while progress[idx] < expected_len:
+                            to_read = min(2 * 1024 * 1024, expected_len - progress[idx])
+                            buf = resp.read(to_read)
+                            if not buf:
+                                break
+                            out.write(buf)
+                            progress[idx] += len(buf)
+                    if progress[idx] < expected_len:
+                        raise EOFError(
+                            f"Slice {idx} closed early: {progress[idx]}/{expected_len} bytes"
+                        )
                 return
-            except Exception:
-                if attempt == 4:
+            except Exception as exc:
+                if attempt == 24:
                     raise
-                time.sleep(2 ** attempt)
+                print(
+                    f"Slice {idx} retry {attempt + 1}/25 at {progress[idx]}/{expected_len}: {exc}",
+                    flush=True,
+                )
+                time.sleep(min(10, 2 ** min(attempt, 4)))
+        if progress[idx] != expected_len:
+            raise SystemExit(f"Slice {idx} incomplete: {progress[idx]} != {expected_len}")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
         futures = [pool.submit(fetch_slice, i) for i in range(num_workers)]
@@ -201,10 +243,13 @@ else:
                 last_report = time.monotonic()
         for f in futures:
             f.result()
+    done_bytes = sum(progress)
+    if done_bytes != total:
+        raise SystemExit(f"Downloaded byte sum mismatch: {done_bytes} != {total}")
 
 actual = os.path.getsize(part_path)
-if actual != expected:
-    raise SystemExit(f"Downloaded size mismatch: {actual} != {expected}")
+if actual != expected or not is_valid_zip(part_path, expected):
+    raise SystemExit(f"Downloaded zip verification failed (size={actual}, expected={expected})")
 os.replace(part_path, dst)
 print(f"Verified assets.zip: {actual} bytes", flush=True)
 PY
