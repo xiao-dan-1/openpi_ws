@@ -52,11 +52,11 @@ VENV_DIR="$WORKSPACE_ROOT/tools/libero-plus-env"
 MAGICK_DIR="$WORKSPACE_ROOT/tools/magick"
 ASSETS_SENTINEL="$LIBERO_PLUS_DIR/libero/libero/assets/.assets_extracted_ok"
 
-mkdir -p "$WORK_TMP" "$DOWNLOAD_DIR" "$CACHE_ROOT/uv" "$CACHE_ROOT/pip" "$CACHE_ROOT/xdg" "$CACHE_ROOT/hf" "$CACHE_ROOT/libero_config"
+mkdir -p "$WORK_TMP" "$DOWNLOAD_DIR" "$WORKSPACE_ROOT/.cache/uv" "$CACHE_ROOT/pip" "$CACHE_ROOT/xdg" "$CACHE_ROOT/hf" "$CACHE_ROOT/libero_config"
 export TMPDIR="$WORK_TMP"
 export TEMP="$WORK_TMP"
 export TMP="$WORK_TMP"
-export UV_CACHE_DIR="$CACHE_ROOT/uv"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$WORKSPACE_ROOT/.cache/uv}"
 export PIP_CACHE_DIR="$CACHE_ROOT/pip"
 export XDG_CACHE_HOME="$CACHE_ROOT/xdg"
 export HF_HOME="$CACHE_ROOT/hf"
@@ -74,14 +74,23 @@ if [[ -d "$OPENPI_DIR/.git" ]] || [[ -f "$OPENPI_DIR/.git" ]]; then
     fi
 fi
 
-# Prefer uv in PATH or ~/.local/bin
-if ! command -v uv >/dev/null 2>&1; then
-    if [[ -x "$HOME/.local/bin/uv" ]]; then
-        export PATH="$HOME/.local/bin:$PATH"
-    else
-        echo "ERROR: uv is required but was not found in PATH or ~/.local/bin/uv" >&2
-        exit 1
-    fi
+# Resolve uv in project convention order: tools/bin/uv -> PATH -> ~/.local/bin/uv -> bootstrap
+uv_bin="$WORKSPACE_ROOT/tools/bin/uv"
+if [[ ! -x "$uv_bin" ]]; then
+    uv_bin="$(command -v uv || true)"
+fi
+if [[ -z "$uv_bin" && -x "$HOME/.local/bin/uv" ]]; then
+    uv_bin="$HOME/.local/bin/uv"
+fi
+if [[ -z "$uv_bin" ]]; then
+    command -v curl >/dev/null || { echo "curl is required to install uv." >&2; exit 1; }
+    uv_installer="$WORK_TMP/uv-install.sh"
+    uv_bin="$WORKSPACE_ROOT/tools/bin/uv"
+    mkdir -p "$WORKSPACE_ROOT/tools/bin"
+    echo "Installing uv into $WORKSPACE_ROOT/tools/bin ..."
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 https://astral.sh/uv/install.sh -o "$uv_installer"
+    UV_INSTALL_DIR="$WORKSPACE_ROOT/tools/bin" UV_NO_MODIFY_PATH=1 sh "$uv_installer"
+    rm -f "$uv_installer"
 fi
 
 # 1. Fetch sylvestf/LIBERO-plus source
@@ -291,9 +300,9 @@ fi
 
 # 4. Build isolated Python 3.8 venv tools/libero-plus-env
 echo "[4/5] Building isolated Python 3.8 environment at $VENV_DIR..."
-PYTHON38_BIN="$(command -v python3.8 || uv python find 3.8)"
+PYTHON38_BIN="$(command -v python3.8 || "$uv_bin" python find 3.8)"
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-    uv venv --python "$PYTHON38_BIN" "$VENV_DIR"
+    "$uv_bin" venv --python "$PYTHON38_BIN" "$VENV_DIR"
 fi
 
 BUILD_CONSTRAINT_FILE="$WORKSPACE_ROOT/pipeline/ops/libero_build_constraints.txt"
@@ -302,34 +311,72 @@ if [[ -f "$BUILD_CONSTRAINT_FILE" ]]; then
 fi
 
 FILTERED_LP_REQS="$WORK_TMP/libero_plus_requirements.txt"
-python3 - "$LIBERO_PLUS_DIR/requirements.txt" "$FILTERED_LP_REQS" <<'PY'
+EXTRA_LP_REQS="$WORK_TMP/libero_plus_extra_requirements.txt"
+LOCK_FILE="$WORKSPACE_ROOT/tools/libero_plus_requirements.lock"
+python3 - "$OPENPI_DIR/examples/libero/requirements.txt" "$LIBERO_PLUS_DIR/requirements.txt" "$FILTERED_LP_REQS" "$EXTRA_LP_REQS" <<'PY'
+import re
 import sys
 
-src, dst = sys.argv[1], sys.argv[2]
-lines = []
-with open(src, "r", encoding="utf-8") as f:
+openpi_req, lp_req, filtered_out, extra_out = sys.argv[1:5]
+name_re = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+def norm(pkg):
+    return re.sub(r"[-_.]+", "-", pkg).lower()
+
+seen = set()
+with open(openpi_req, "r", encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith(("#", "-")):
+            continue
+        m = name_re.match(s)
+        if m:
+            seen.add(norm(m.group(1)))
+
+filtered_lines = []
+with open(lp_req, "r", encoding="utf-8") as f:
     for raw in f:
         s = raw.strip()
-        if s.startswith("robosuite=="):
-            lines.append("robosuite>=1.4.0,<1.5\n")
-        elif s.startswith("gym=="):
-            # openpi requirements already install gym==0.25.2 cleanly under Python 3.8
-            lines.append("gym>=0.25.2,<0.27\n")
-        else:
-            lines.append(raw)
-with open(dst, "w", encoding="utf-8") as f:
-    f.writelines(lines)
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("-e ") or s == ".":
+            continue
+        if s.startswith("-"):
+            filtered_lines.append(raw)
+            continue
+        m = name_re.match(s)
+        if m:
+            pkg = norm(m.group(1))
+            if pkg in seen:
+                continue
+            seen.add(pkg)
+        filtered_lines.append(raw)
+
+with open(filtered_out, "w", encoding="utf-8") as f:
+    f.writelines(filtered_lines)
+
+extras = []
+for pkg in ("usd-core", "wand", "scikit-image", "opencv-python"):
+    if norm(pkg) not in seen:
+        extras.append(pkg + "\n")
+with open(extra_out, "w", encoding="utf-8") as f:
+    f.writelines(extras)
 PY
 
-uv pip install --python "$VENV_DIR/bin/python" \
-    -r "$OPENPI_DIR/examples/libero/requirements.txt" \
-    --extra-index-url https://download.pytorch.org/whl/cu113
+"$uv_bin" pip compile --python "$VENV_DIR/bin/python" \
+    "$OPENPI_DIR/examples/libero/requirements.txt" \
+    "$FILTERED_LP_REQS" \
+    "$EXTRA_LP_REQS" \
+    "$OPENPI_DIR/packages/openpi-client/pyproject.toml" \
+    --extra-index-url https://download.pytorch.org/whl/cu113 \
+    --index-strategy unsafe-best-match \
+    --output-file "$LOCK_FILE"
 
-uv pip install --python "$VENV_DIR/bin/python" \
-    -r "$FILTERED_LP_REQS" \
-    usd-core wand scikit-image opencv-python
+"$uv_bin" pip sync --python "$VENV_DIR/bin/python" "$LOCK_FILE" \
+    --extra-index-url https://download.pytorch.org/whl/cu113 \
+    --index-strategy unsafe-best-match
 
-uv pip install --python "$VENV_DIR/bin/python" --no-deps \
+"$uv_bin" pip install --python "$VENV_DIR/bin/python" --no-deps \
     -e "$OPENPI_DIR/packages/openpi-client"
 
 # LIBERO-plus has no top-level libero/__init__.py; expose via .pth so `import libero` resolves it cleanly.
@@ -361,7 +408,7 @@ if [[ -d "$MAGICK_DIR/usr/lib" ]]; then
     [[ -n "$CONFIG_DIR" ]] && export MAGICK_CONFIGURE_PATH="$CONFIG_DIR"
 fi
 
-uv pip check --python "$VENV_DIR/bin/python"
+"$uv_bin" pip check --python "$VENV_DIR/bin/python"
 PYTHONPATH="$LIBERO_PLUS_DIR" "$VENV_DIR/bin/python" -B -c '
 import io
 import numpy as np
