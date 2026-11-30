@@ -313,6 +313,7 @@ def _build_worker_env(render_backend):
     child_env["MKL_NUM_THREADS"] = "1"
     child_env["NUMEXPR_NUM_THREADS"] = "1"
     child_env["TORCH_NUM_THREADS"] = "1"
+    child_env.setdefault("MALLOC_ARENA_MAX", "2")
     if render_backend == "osmesa":
         child_env["CUDA_VISIBLE_DEVICES"] = ""
     return child_env

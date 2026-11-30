@@ -289,6 +289,7 @@ class EvalEntrypointTests(unittest.TestCase):
                     and env["MKL_NUM_THREADS"] == "1"
                     and env["NUMEXPR_NUM_THREADS"] == "1"
                     and env["TORCH_NUM_THREADS"] == "1"
+                    and env["MALLOC_ARENA_MAX"] == "2"
                     for env in seen_envs
                 ))
                 if save:
@@ -570,6 +571,22 @@ class EvalEntrypointTests(unittest.TestCase):
                 "shard_trials": 1,
             })
             self.assertEqual(resumed["episodes_completed"], 40)
+
+    def test_eval_worker_trim_process_heap_is_safe(self):
+        import ctypes
+        from pipeline.eval import eval_worker
+
+        old_cached = eval_worker._LIBC_MALLOC_TRIM
+        try:
+            eval_worker._LIBC_MALLOC_TRIM = None
+            result = eval_worker._trim_process_heap()
+            self.assertIsInstance(result, bool)
+
+            eval_worker._LIBC_MALLOC_TRIM = None
+            with mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libc")):
+                self.assertFalse(eval_worker._trim_process_heap())
+        finally:
+            eval_worker._LIBC_MALLOC_TRIM = old_cached
 
 
 if __name__ == "__main__":

@@ -256,6 +256,33 @@ def _load_official_evaluator(workspace):
     return official
 
 
+_LIBC_MALLOC_TRIM = None
+
+
+def _trim_process_heap():
+    """Return freed glibc heap arenas to the OS on Linux; safe no-op elsewhere."""
+    global _LIBC_MALLOC_TRIM
+    if _LIBC_MALLOC_TRIM is False or not sys.platform.startswith("linux"):
+        return False
+    if _LIBC_MALLOC_TRIM is None:
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            trim_fn = getattr(libc, "malloc_trim", None)
+            _LIBC_MALLOC_TRIM = trim_fn if callable(trim_fn) else False
+        except Exception:
+            _LIBC_MALLOC_TRIM = False
+            return False
+    if not _LIBC_MALLOC_TRIM:
+        return False
+    try:
+        _LIBC_MALLOC_TRIM(0)
+        return True
+    except Exception:
+        return False
+
+
 def _run_shard(task, official, client, evaluation_log_cls):
     shard_id = task["shard_id"]
     suite_name = task["suite"]
@@ -427,6 +454,7 @@ def _run_shard(task, official, client, evaluation_log_cls):
                     pass
         created_envs.clear()
         gc.collect()
+        _trim_process_heap()
         if no_videos and video_dir.is_dir():
             shutil.rmtree(str(video_dir), ignore_errors=True)
         _atomic_write_json(shard_result_path, report)
