@@ -178,6 +178,8 @@ def main():
                         help="Enable fast prefix inference for pi05_libero (2 cameras, compact max_token_len, fused norm)")
     parser.add_argument("--fast-max-token-len", type=int, default=48,
                         help="Inference max_token_len when --fast-prefix is enabled (default: 48)")
+    parser.add_argument("--merge-lora", action="store_true",
+                        help="Merge LoRA adapter weights into base weights in memory before JIT warmup")
     parser.add_argument("--output", type=Path, help="Optionally save the service record; otherwise print it only")
     add_memory_argument(parser)
     args = parser.parse_args()
@@ -243,6 +245,11 @@ def main():
     label = f"{args.policy_config}/{variant}" if variant is not None else args.policy_config
     logging.info("Loading policy (%s) from %s with checkpoint-owned statistics", label, checkpoint)
     policy = create_trained_policy(config, checkpoint)
+    lora_merge_info = None
+    if args.merge_lora:
+        from pipeline.inference.lora_merge import apply_lora_merge
+        lora_merge_info = apply_lora_merge(policy, config.model)
+        logging.info("LoRA merge result: %s", lora_merge_info)
     fast_prefix_info = None
     if args.fast_prefix:
         from pipeline.inference.fast_prefix import apply_fast_prefix
@@ -282,6 +289,8 @@ def main():
         metadata["pipeline"] = pipeline_meta
     if fast_prefix_info is not None:
         metadata["fast_prefix"] = fast_prefix_info
+    if lora_merge_info is not None:
+        metadata["lora_merge"] = lora_merge_info
     metadata["server_runtime"] = {
         "memory_fraction": args.memory_fraction,
         "max_batch_size": args.max_batch_size,
@@ -296,6 +305,8 @@ def main():
     }
     if fast_prefix_info is not None:
         report["fast_prefix"] = fast_prefix_info
+    if lora_merge_info is not None:
+        report["lora_merge"] = lora_merge_info
     if warmup_buckets is not None:
         report["warmup_buckets"] = warmup_buckets
     emit_report(report, args.output)

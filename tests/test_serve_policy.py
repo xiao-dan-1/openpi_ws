@@ -378,6 +378,43 @@ class ServePolicyTests(unittest.TestCase):
         self.assertEqual(self.report.call_args.args[0]["compile_cache_dir"], expected)
         self.assertEqual(os.environ["JAX_COMPILATION_CACHE_DIR"], expected)
 
+    def test_merge_lora_runs_before_fast_prefix_without_mutating_pipeline_identity(self):
+        self.fixture("pi05_libero")
+        call_order = []
+        merge_info = {
+            "enabled": True,
+            "merged_tensors": 10,
+            "paligemma_variant": "gemma_2b_lora",
+            "action_expert_variant": "gemma_300m_lora",
+        }
+        fast_info = {
+            "enabled": True,
+            "active_cameras": ["base_0_rgb", "left_wrist_0_rgb"],
+            "max_token_len": 80,
+            "fused_image_norm": True,
+        }
+
+        def fake_merge(policy, model_cfg):
+            del policy, model_cfg
+            call_order.append("merge")
+            return merge_info
+
+        def fake_fast(policy, max_token_len=48):
+            del policy, max_token_len
+            call_order.append("fast_prefix")
+            return fast_info
+
+        with mock.patch("pipeline.inference.lora_merge.apply_lora_merge", side_effect=fake_merge), \
+             mock.patch("pipeline.inference.fast_prefix.apply_fast_prefix", side_effect=fake_fast):
+            self.invoke("--merge-lora", "--fast-prefix", "--fast-max-token-len", "80", policy_config="pi05_libero")
+
+        self.assertEqual(call_order, ["merge", "fast_prefix"])
+        meta = self.server.call_args.kwargs["metadata"]
+        self.assertEqual(meta["lora_merge"], merge_info)
+        self.assertEqual(meta["fast_prefix"], fast_info)
+        self.assertEqual(meta["pipeline"]["norm_stats_sha256"], self.record["norm_stats_sha256"])
+        self.assertEqual(self.report.call_args.args[0]["lora_merge"], merge_info)
+
 
 if __name__ == "__main__":
     unittest.main()
