@@ -27,6 +27,7 @@ from pipeline.eval.libero_plus import (
     PROMPT_MODE_CHOICES,
     clamp_video_path,
     extract_clean_prompt,
+    install_numba_noise_kernels,
     libero_plus_root,
     load_task_classification,
     magick_runtime_env,
@@ -1281,6 +1282,7 @@ def run_evaluation(args, output):
         rpc_samples = []
         with contextlib.ExitStack() as stack:
             if benchmark == "libero_plus":
+                install_numba_noise_kernels()
                 real_get_benchmark_dict = official.benchmark.get_benchmark_dict
                 selected_task_ids = [int(item["task_id"]) for item in selected_specs]
 

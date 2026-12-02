@@ -14,8 +14,10 @@ from pipeline.common.config import WORKSPACE
 from pipeline.common.metrics import make_rpc_sample
 from pipeline.eval import eval_libero, eval_worker, runtime
 from pipeline.eval.libero_plus import (
+    NUMBA_NOISE_DISABLE_ENV,
     PERTURBATION_CATEGORIES,
     clamp_video_path,
+    install_numba_noise_kernels,
     load_task_classification,
     magick_runtime_env,
     normalize_perturbations,
@@ -472,6 +474,127 @@ class LiberoPlusTests(unittest.TestCase):
                  patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": "pi05_libero"}):
                 with self.assertRaises(ValueError):
                     eval_libero.run_multi_suite_evaluation(args, out_dir)
+
+    def test_install_numba_noise_kernels_patch_idempotent_and_disable_env(self):
+        import numpy as np
+
+        fake_mod = types.ModuleType("_fake_env_wrapper")
+        fake_mod.gaussian = lambda arr, sigma=1.0, channel_axis=-1: np.asarray(arr, dtype=np.float64)
+        orig_glass = lambda x, severity=1: x
+        orig_zoom = lambda x, severity=1: x
+        fake_mod.glass_blur = orig_glass
+        fake_mod.zoom_blur = orig_zoom
+
+        with patch.dict(os.environ, {NUMBA_NOISE_DISABLE_ENV: "1"}, clear=False):
+            self.assertFalse(install_numba_noise_kernels(fake_mod))
+        self.assertIs(fake_mod.glass_blur, orig_glass)
+
+        real_import = __import__
+
+        def fail_numba_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "numba":
+                raise ImportError("no numba")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with patch("pipeline.eval.libero_plus._NUMBA_NOISE_KERNELS", {}), \
+             patch("builtins.__import__", side_effect=fail_numba_import):
+            self.assertFalse(install_numba_noise_kernels(fake_mod))
+        self.assertIs(fake_mod.glass_blur, orig_glass)
+
+        with patch.dict(os.environ, {NUMBA_NOISE_DISABLE_ENV: "0"}, clear=False):
+            self.assertTrue(install_numba_noise_kernels(fake_mod))
+            patched_glass = fake_mod.glass_blur
+            patched_zoom = fake_mod.zoom_blur
+            self.assertIsNot(patched_glass, orig_glass)
+            self.assertIsNot(patched_zoom, orig_zoom)
+            self.assertIs(fake_mod._openpi_orig_glass_blur, orig_glass)
+            self.assertIs(fake_mod._openpi_orig_zoom_blur, orig_zoom)
+            self.assertTrue(install_numba_noise_kernels(fake_mod))
+            self.assertIs(fake_mod.glass_blur, patched_glass)
+
+    def test_numba_noise_kernels_bitwise_equivalence(self):
+        import numpy as np
+        from scipy.ndimage import gaussian_filter, zoom as scizoom
+
+        def gaussian_fn(arr, sigma=1.0, channel_axis=-1):
+            del channel_axis
+            return gaussian_filter(arr, sigma=(sigma, sigma, 0))
+
+        def upstream_glass_blur(x, severity=1):
+            c = [
+                (0.5, 1, 3), (0.7, 1, 3), (0.9, 2, 3), (1.0, 2, 2), (1.1, 3, 2),
+                (1.3, 3, 2), (1.5, 4, 2), (1.8, 4, 2), (2.2, 5, 1), (2.5, 5, 1),
+            ][severity - 1]
+            arr = np.uint8(gaussian_fn(np.array(x) / 255.0, sigma=c[0], channel_axis=-1) * 255)
+            height_x, weight_x = arr.shape[0], arr.shape[1]
+            for _ in range(c[2]):
+                for h in range(height_x - c[1], c[1], -1):
+                    for w in range(weight_x - c[1], c[1], -1):
+                        dx, dy = np.random.randint(-c[1], c[1], size=(2,))
+                        h_prime, w_prime = h + dy, w + dx
+                        arr[h, w], arr[h_prime, w_prime] = arr[h_prime, w_prime], arr[h, w]
+            return np.clip(gaussian_fn(arr / 255.0, sigma=c[0], channel_axis=-1), 0, 1) * 255
+
+        def upstream_zoom_blur(x, severity=1):
+            c = [
+                np.arange(1, 1.11, 0.01),
+                np.arange(1, 1.16, 0.01),
+                np.arange(1, 1.21, 0.02),
+                np.arange(1, 1.26, 0.02),
+                np.arange(1, 1.31, 0.03),
+                np.arange(1, 1.36, 0.01),
+                np.arange(1, 1.41, 0.01),
+                np.arange(1, 1.46, 0.02),
+                np.arange(1, 1.51, 0.02),
+                np.arange(1, 1.56, 0.03),
+            ][severity - 1]
+            arr = (np.array(x) / 255.0).astype(np.float32)
+            out = np.zeros_like(arr)
+            h = arr.shape[0]
+            for zf in c:
+                ch = int(np.ceil(h / float(zf)))
+                top = (h - ch) // 2
+                zoomed = scizoom(arr[top:top + ch, top:top + ch], (zf, zf, 1), order=1)
+                trim_top = (zoomed.shape[0] - h) // 2
+                out += zoomed[trim_top:trim_top + h, trim_top:trim_top + h]
+            arr = (arr + out) / (len(c) + 1)
+            return np.clip(arr, 0, 1) * 255
+
+        fake_mod = types.ModuleType("_fake_equiv_wrapper")
+        fake_mod.gaussian = gaussian_fn
+        fake_mod.glass_blur = upstream_glass_blur
+        fake_mod.zoom_blur = upstream_zoom_blur
+        self.assertTrue(install_numba_noise_kernels(fake_mod))
+
+        rng = np.random.default_rng(7)
+        img64 = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+        for sev in range(1, 11):
+            np.random.seed(2000 + sev)
+            ref_g = upstream_glass_blur(img64, severity=sev)
+            st_ref = np.random.get_state()
+
+            np.random.seed(2000 + sev)
+            got_g = fake_mod.glass_blur(img64, severity=sev)
+            st_got = np.random.get_state()
+
+            self.assertTrue(np.array_equal(ref_g, got_g), msg=f"glass_blur mismatch at severity={sev}")
+            self.assertEqual(st_ref[0], st_got[0])
+            self.assertTrue(np.array_equal(st_ref[1], st_got[1]))
+            self.assertEqual(st_ref[2:], st_got[2:])
+
+            ref_z = upstream_zoom_blur(img64, severity=sev)
+            got_z = fake_mod.zoom_blur(img64, severity=sev)
+            self.assertLessEqual(float(np.max(np.abs(ref_z - got_z))), 1e-4, msg=f"zoom_blur 64 mismatch sev={sev}")
+            self.assertTrue(
+                np.array_equal(np.uint8(ref_z), np.uint8(got_z)),
+                msg=f"zoom_blur 64 uint8 mismatch sev={sev}",
+            )
+
+        img256 = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+        for sev in range(1, 11):
+            ref_z256 = upstream_zoom_blur(img256, severity=sev)
+            got_z256 = fake_mod.zoom_blur(img256, severity=sev)
+            self.assertEqual(float(np.max(np.abs(ref_z256 - got_z256))), 0.0, msg=f"zoom_blur 256 mismatch sev={sev}")
 
 
 if __name__ == "__main__":

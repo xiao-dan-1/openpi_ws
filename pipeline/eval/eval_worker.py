@@ -20,6 +20,7 @@ from pipeline.eval.libero_plus import (
     PROMPT_MODE_CHOICES,
     clamp_video_path,
     extract_clean_prompt,
+    install_numba_noise_kernels,
     patch_libero_plus_env_args,
 )
 from pipeline.inference.policy_rpc import prepare_client
@@ -371,6 +372,8 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
                 return {**original, suite_name: lambda: _TrialSliceSuite(factory(), task_id, trial_indices)}
 
             stack.enter_context(patch.object(official.benchmark, "get_benchmark_dict", filtered_benchmark_dict))
+            if benchmark == "libero_plus":
+                install_numba_noise_kernels()
             if benchmark == "libero_plus" and hasattr(official, "OffScreenRenderEnv"):
                 real_offscreen_env = official.OffScreenRenderEnv
 
@@ -569,6 +572,8 @@ def main(argv=None):
     else:
         prepare_simulation(args.render_backend, benchmark=args.benchmark)
     official = _load_official_evaluator(WORKSPACE)
+    if args.benchmark == "libero_plus":
+        install_numba_noise_kernels()
     real_client_cls = official._websocket_client_policy.WebsocketClientPolicy
     client = _ReconnectingTimedClient(
         real_client_cls,

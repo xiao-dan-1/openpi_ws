@@ -58,6 +58,8 @@ PERTURBATION_ALIASES = {
 }
 
 _NOISE_LEVEL_RE = re.compile(r"_noise_(\d+)(?:$|\b)")
+NUMBA_NOISE_DISABLE_ENV = "OPENPI_DISABLE_NUMBA_NOISE"
+_NUMBA_NOISE_KERNELS = {}
 
 
 def libero_plus_root(workspace):
@@ -273,6 +275,174 @@ def extract_clean_prompt(env, fallback):
         if isinstance(text, str) and text.strip():
             return text.strip()
     return fallback
+
+
+_GLASS_BLUR_PARAMS = (
+    (0.5, 1, 3),
+    (0.7, 1, 3),
+    (0.9, 2, 3),
+    (1.0, 2, 2),
+    (1.1, 3, 2),
+    (1.3, 3, 2),
+    (1.5, 4, 2),
+    (1.8, 4, 2),
+    (2.2, 5, 1),
+    (2.5, 5, 1),
+)
+
+
+def _build_numba_noise_kernels():
+    """Compile and cache Numba njit kernels for LIBERO-Plus glass_blur and zoom_blur."""
+    cached = _NUMBA_NOISE_KERNELS.get("kernels")
+    if cached is not None:
+        return cached
+
+    import numba
+    import numpy as np
+
+    @numba.njit(cache=False)
+    def _glass_blur_shuffle(x, draws, max_delta):
+        iters = draws.shape[0]
+        height_x = x.shape[0]
+        weight_x = x.shape[1]
+        channels = x.shape[2]
+        for i in range(iters):
+            hi_idx = 0
+            for h in range(height_x - max_delta, max_delta, -1):
+                wi_idx = 0
+                for w in range(weight_x - max_delta, max_delta, -1):
+                    dx = draws[i, hi_idx, wi_idx, 0]
+                    dy = draws[i, hi_idx, wi_idx, 1]
+                    h_prime = h + dy
+                    w_prime = w + dx
+                    # Match NumPy view-copy semantics in upstream env_wrapper.py (`x[h, w], x[h', w'] = ...`).
+                    for ch in range(channels):
+                        x[h, w, ch] = x[h_prime, w_prime, ch]
+                    wi_idx += 1
+                hi_idx += 1
+
+    @numba.njit(cache=False)
+    def _zoom_blur_accum(x, out, zoom_factors):
+        h = x.shape[0]
+        w = x.shape[1]
+        channels = x.shape[2]
+        for zi in range(len(zoom_factors)):
+            zf = float(zoom_factors[zi])
+            ch = int(np.ceil(h / zf))
+            top = (h - ch) // 2
+            zh = int(round(ch * zf))
+            zw = zh
+            trim_top = (zh - h) // 2
+            trim_left = (zw - w) // 2
+            scale_r = (ch - 1.0) / (zh - 1.0) if zh > 1 else 0.0
+            scale_c = (ch - 1.0) / (zw - 1.0) if zw > 1 else 0.0
+            for oy in range(h):
+                out_r = trim_top + oy
+                in_r = out_r * scale_r
+                if in_r < 0.0 or in_r > (ch - 1):
+                    continue
+                r0 = int(np.floor(in_r))
+                r1 = r0 + 1 if r0 + 1 < ch else r0
+                dr = in_r - r0
+                sr0 = top + r0
+                sr1 = top + r1
+                for ox in range(w):
+                    out_c = trim_left + ox
+                    in_c = out_c * scale_c
+                    if in_c < 0.0 or in_c > (ch - 1):
+                        continue
+                    c0 = int(np.floor(in_c))
+                    c1 = c0 + 1 if c0 + 1 < ch else c0
+                    dc = in_c - c0
+                    sc0 = top + c0
+                    sc1 = top + c1
+                    w00 = (1.0 - dr) * (1.0 - dc)
+                    w01 = (1.0 - dr) * dc
+                    w10 = dr * (1.0 - dc)
+                    w11 = dr * dc
+                    for ch_idx in range(channels):
+                        val = (
+                            w00 * x[sr0, sc0, ch_idx]
+                            + w01 * x[sr0, sc1, ch_idx]
+                            + w10 * x[sr1, sc0, ch_idx]
+                            + w11 * x[sr1, sc1, ch_idx]
+                        )
+                        out[oy, ox, ch_idx] += np.float32(val)
+
+    kernels = (_glass_blur_shuffle, _zoom_blur_accum)
+    _NUMBA_NOISE_KERNELS["kernels"] = kernels
+    return kernels
+
+
+def install_numba_noise_kernels(env_wrapper_module=None):
+    """Monkey-patch LIBERO-Plus glass_blur and zoom_blur with bitwise-equivalent Numba kernels."""
+    if os.environ.get(NUMBA_NOISE_DISABLE_ENV, "").strip().lower() in ("1", "true", "yes"):
+        return False
+
+    try:
+        import importlib
+        import numpy as np
+
+        if env_wrapper_module is None:
+            env_wrapper_module = importlib.import_module("libero.libero.envs.env_wrapper")
+
+        gaussian_fn = getattr(env_wrapper_module, "gaussian", None)
+        if gaussian_fn is None:
+            from skimage.filters import gaussian as gaussian_fn
+
+        glass_shuffle_fn, zoom_accum_fn = _build_numba_noise_kernels()
+    except ImportError:
+        return False
+
+    if not (hasattr(env_wrapper_module, "glass_blur") and hasattr(env_wrapper_module, "zoom_blur")):
+        return False
+    if getattr(env_wrapper_module, "_openpi_numba_noise_patched", False):
+        return True
+
+    orig_glass_blur = env_wrapper_module.glass_blur
+    orig_zoom_blur = env_wrapper_module.zoom_blur
+
+    def fast_glass_blur(x, severity=1):
+        arr_in = np.array(x)
+        if arr_in.ndim != 3:
+            return orig_glass_blur(x, severity=severity)
+        sigma, max_delta, iters = _GLASS_BLUR_PARAMS[severity - 1]
+        arr = np.uint8(gaussian_fn(arr_in / 255.0, sigma=sigma, channel_axis=-1) * 255)
+        height_x, weight_x = arr.shape[0], arr.shape[1]
+        h_cnt = max(0, height_x - 2 * max_delta)
+        w_cnt = max(0, weight_x - 2 * max_delta)
+        if iters > 0 and h_cnt > 0 and w_cnt > 0:
+            draws = np.random.randint(-max_delta, max_delta, size=(iters, h_cnt, w_cnt, 2))
+            glass_shuffle_fn(arr, draws, max_delta)
+        return np.clip(gaussian_fn(arr / 255.0, sigma=sigma, channel_axis=-1), 0, 1) * 255
+
+    def fast_zoom_blur(x, severity=1):
+        arr = (np.array(x) / 255.0).astype(np.float32)
+        if arr.ndim != 3 or arr.shape[0] != arr.shape[1]:
+            return orig_zoom_blur(x, severity=severity)
+        zoom_factors = (
+            np.arange(1, 1.11, 0.01),
+            np.arange(1, 1.16, 0.01),
+            np.arange(1, 1.21, 0.02),
+            np.arange(1, 1.26, 0.02),
+            np.arange(1, 1.31, 0.03),
+            np.arange(1, 1.36, 0.01),
+            np.arange(1, 1.41, 0.01),
+            np.arange(1, 1.46, 0.02),
+            np.arange(1, 1.51, 0.02),
+            np.arange(1, 1.56, 0.03),
+        )[severity - 1]
+        out = np.zeros_like(arr)
+        zoom_accum_fn(arr, out, np.asarray(zoom_factors, dtype=np.float64))
+        arr = (arr + out) / (len(zoom_factors) + 1)
+        return np.clip(arr, 0, 1) * 255
+
+    env_wrapper_module._openpi_orig_glass_blur = orig_glass_blur
+    env_wrapper_module._openpi_orig_zoom_blur = orig_zoom_blur
+    env_wrapper_module._openpi_numba_noise_patched = True
+    env_wrapper_module.glass_blur = fast_glass_blur
+    env_wrapper_module.zoom_blur = fast_zoom_blur
+    return True
 
 
 def summarize_by_perturbation(reports):
