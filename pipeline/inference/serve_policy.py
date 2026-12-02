@@ -194,6 +194,13 @@ def main():
     runtime.verify_upstream_revision(WORKSPACE / "openpi", verify_ancestry=args.policy_config != "pi05_q5")
     runtime.prepare_environment(WORKSPACE, cpu=False, gpu=args.gpu)
     configure_memory_fraction(args.memory_fraction)
+    if args.max_batch_size > 1 and args.memory_fraction > 0.65:
+        logging.warning(
+            "memory-fraction=%.2f with max_batch_size=%d may OOM if MuJoCo EGL workers share this GPU; "
+            "consider --memory-fraction 0.60 --max-batch-size 4 on 24 GB GPUs.",
+            args.memory_fraction,
+            args.max_batch_size,
+        )
     compile_cache_dir = None
     if not args.no_compile_cache:
         cache_path = (args.compile_cache_dir or (Path.home() / ".cache/jax")).expanduser().resolve()
@@ -273,9 +280,14 @@ def main():
         metadata["pipeline"] = pipeline_meta
     if fast_prefix_info is not None:
         metadata["fast_prefix"] = fast_prefix_info
+    metadata["server_runtime"] = {
+        "memory_fraction": args.memory_fraction,
+        "max_batch_size": args.max_batch_size,
+    }
     report = {
         "config": args.policy_config, "checkpoint": str(checkpoint), "gpu": args.gpu,
         "host": args.host, "port": args.port, "warmup_seconds": warmup_seconds,
+        "memory_fraction": args.memory_fraction,
         "max_batch_size": args.max_batch_size, "batch_timeout_ms": args.batch_timeout_ms,
         "max_queue_size": args.max_queue_size,
         "compile_cache_dir": compile_cache_dir, "metadata": metadata,

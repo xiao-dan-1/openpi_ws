@@ -588,6 +588,151 @@ class EvalEntrypointTests(unittest.TestCase):
         finally:
             eval_worker._LIBC_MALLOC_TRIM = old_cached
 
+    def test_reconnecting_client_and_single_worker_reject_non_finite_actions(self):
+        from pipeline.eval import eval_worker
+
+        class _NanClient:
+            def __init__(self, host, port):
+                self.calls = 0
+
+            def infer(self, obs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"server_timing": {"infer_ms": 5.0}}
+                return {"actions": [[0.0, float("nan")]]}
+
+        client = eval_worker._ReconnectingTimedClient(_NanClient, "127.0.0.1", 8000, max_retries=2, retry_backoff_base=0.0)
+        client.infer({})
+        with self.assertRaises(eval_worker.FatalNonFiniteActionError):
+            client.infer({})
+        # FatalNonFiniteActionError must abort immediately without retry backoff.
+        self.assertEqual(client._client.calls, 2)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_ws_mod = SimpleNamespace(WebsocketClientPolicy=_NanClient)
+
+            def evaluate(args):
+                c = fake_ws_mod.WebsocketClientPolicy(args.host, args.port)
+                c.infer({})
+                c.infer({})
+
+            official = SimpleNamespace(Args=SimpleNamespace, _websocket_client_policy=fake_ws_mod, eval_libero=evaluate)
+            spec = SimpleNamespace(name="_pipeline_libero_evaluator", loader=SimpleNamespace(exec_module=lambda m: None))
+            output = root / "nan_eval"
+            argv = ["eval_libero", "--host", "127.0.0.1", "--port", "8000", "--trials", "1", "--output-dir", str(output)]
+            with mock.patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(eval_libero, "WORKSPACE", root), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "prepare_simulation"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
+                 mock.patch("importlib.util.spec_from_file_location", return_value=spec), \
+                 mock.patch("importlib.util.module_from_spec", return_value=official), \
+                 self.assertRaises(eval_worker.FatalNonFiniteActionError):
+                eval_libero.main()
+            saved = json.loads((output / "result.json").read_text())
+            self.assertEqual(saved["status"], "FAIL")
+            self.assertIn("FatalNonFiniteActionError", saved["error"])
+
+    def test_replan_steps_validation_forwarding_and_resume_mismatch(self):
+        with mock.patch.object(sys, "argv", ["eval_libero", "--replan-steps", "0"]), \
+             mock.patch.object(eval_libero, "dispatch_simulation") as dispatch, \
+             contextlib.redirect_stderr(io.StringIO()), \
+             self.assertRaises(SystemExit) as ctx:
+            eval_libero.main()
+        self.assertEqual(ctx.exception.code, 2)
+        dispatch.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seen_replan = []
+
+            def evaluate(args):
+                seen_replan.append(args.replan_steps)
+                logging.info("# successes: 1 (100.0%%)")
+                logging.info("Total episodes: 1")
+                logging.info("Total success rate: 1.0")
+
+            suite_obj = SimpleNamespace(
+                n_tasks=10,
+                get_task=lambda i: f"task_{i}",
+                get_task_init_states=lambda i: [f"init_{i}"],
+            )
+            benchmark = SimpleNamespace(get_benchmark_dict=lambda: {"libero_spatial": lambda: suite_obj})
+            official = SimpleNamespace(Args=SimpleNamespace, benchmark=benchmark, eval_libero=evaluate)
+            spec = SimpleNamespace(name="_pipeline_libero_evaluator", loader=SimpleNamespace(exec_module=lambda m: None))
+            out_single = root / "single"
+            argv_single = [
+                "eval_libero", "--host", "127.0.0.1", "--port", "8000", "--task-id", "0",
+                "--trials", "1", "--replan-steps", "10", "--no-videos", "--output-dir", str(out_single),
+            ]
+            with mock.patch.object(sys, "argv", argv_single), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(eval_libero, "WORKSPACE", root), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "prepare_simulation"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"ok": True}), \
+                 mock.patch("importlib.util.spec_from_file_location", return_value=spec), \
+                 mock.patch("importlib.util.module_from_spec", return_value=official):
+                eval_libero.main()
+            self.assertEqual(seen_replan, [10])
+            self.assertEqual(json.loads((out_single / "result.json").read_text())["replan_steps"], 10)
+
+            out_pooled = root / "pooled"
+            seen_envs = []
+            seen_cmds = []
+            argv_pooled = [
+                "eval_libero", "--host", "127.0.0.1", "--port", "8000", "--suite", "libero_spatial",
+                "--task-id", "0", "--trials", "2", "--workers", "2", "--replan-steps", "10",
+                "--no-videos", "--output-dir", str(out_pooled),
+            ]
+            with mock.patch.object(sys, "argv", argv_pooled), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
+                eval_libero.main()
+            manifest = json.loads((out_pooled / "shards_manifest.json").read_text())
+            self.assertEqual(manifest["replan_steps"], 10)
+
+            argv_mismatch = [
+                "eval_libero", "--host", "127.0.0.1", "--port", "8000", "--suite", "libero_spatial",
+                "--task-id", "0", "--trials", "2", "--workers", "2", "--replan-steps", "5",
+                "--resume", "--no-videos", "--output-dir", str(out_pooled),
+            ]
+            with mock.patch.object(sys, "argv", argv_mismatch), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 self.assertRaisesRegex(ValueError, "replan_steps"):
+                eval_libero.main()
+
+            # Legacy manifest without replan_steps resumes cleanly with default replan_steps=5.
+            manifest.pop("replan_steps")
+            (out_pooled / "shards_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with mock.patch.object(sys, "argv", argv_mismatch), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(runtime, "_ensure_local_runtime"), \
+                 mock.patch.object(eval_libero, "read_server_metadata", return_value={"pipeline": {"step": 29999}}), \
+                 mock.patch.object(eval_libero.subprocess, "Popen", side_effect=self._fake_worker_popen(seen_envs, seen_cmds)):
+                eval_libero.main()
+
+    def test_preflight_warnings_logged_for_short_token_len_and_high_egl_memory(self):
+        with self.assertLogs(level="WARNING") as captured:
+            warnings = eval_libero._check_server_preflight_warnings(
+                {
+                    "fast_prefix": {"enabled": True, "max_token_len": 48},
+                    "server_runtime": {"memory_fraction": 0.75, "max_batch_size": 8},
+                },
+                benchmark="libero_plus",
+                prompt_mode="raw",
+                render_backend="egl",
+                workers=8,
+            )
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("max_token_len=48" in line for line in captured.output))
+        self.assertTrue(any("memory_fraction=0.75" in line for line in captured.output))
+
 
 if __name__ == "__main__":
     unittest.main()

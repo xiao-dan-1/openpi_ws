@@ -86,6 +86,8 @@ class BatchedPolicyRunner:
         valid_indices = []
         transformed = []
         raw_states = []
+        truncation_info = {}
+        tokenizer = getattr(self._policy, "_fast_prefix_tokenizer", None)
         errors = [None] * total
         for idx, obs in enumerate(obs_list):
             try:
@@ -94,6 +96,11 @@ class BatchedPolicyRunner:
                 raw_states.append(item["state"])
                 transformed.append(item)
                 valid_indices.append(idx)
+                if tokenizer is not None:
+                    truncation_info[idx] = (
+                        bool(getattr(tokenizer, "last_truncated", False)),
+                        int(getattr(tokenizer, "last_token_len", 0)),
+                    )
             except Exception as exc:
                 errors[idx] = exc
 
@@ -139,10 +146,15 @@ class BatchedPolicyRunner:
         outputs = [None] * total
         for pos, orig_idx in enumerate(valid_indices):
             try:
-                outputs[orig_idx] = self._policy._output_transform({
+                item_out = self._policy._output_transform({
                     "state": raw_states[pos],
                     "actions": host_actions[pos],
                 })
+                if isinstance(item_out, dict) and "actions" in item_out:
+                    action_arr = np.asarray(item_out["actions"])
+                    if action_arr.size == 0 or not bool(np.all(np.isfinite(action_arr))):
+                        raise ValueError("Policy inference returned empty or non-finite actions")
+                outputs[orig_idx] = item_out
             except Exception as exc:
                 errors[orig_idx] = exc
         postprocess_ms = (time.monotonic() - t_post0) * 1000.0
@@ -152,7 +164,7 @@ class BatchedPolicyRunner:
             item_out = outputs[orig_idx]
             if item_out is not None:
                 item_out["policy_timing"] = {"infer_ms": gpu_infer_ms}
-                item_out["server_timing"] = {
+                timing = {
                     "infer_ms": gpu_infer_ms,
                     "preprocess_h2d_ms": preprocess_h2d_ms,
                     "postprocess_ms": postprocess_ms,
@@ -161,6 +173,11 @@ class BatchedPolicyRunner:
                     "batch_size": k,
                     "padded_batch_size": bucket,
                 }
+                was_truncated, token_len = truncation_info.get(orig_idx, (False, 0))
+                if was_truncated:
+                    timing["prompt_truncated"] = True
+                    timing["prompt_token_len"] = token_len
+                item_out["server_timing"] = timing
         return [(outputs[idx], errors[idx]) for idx in range(total)]
 
     def infer_batch(self, obs_list):

@@ -354,7 +354,21 @@ class ServePolicyTests(unittest.TestCase):
         metadata = self.server.call_args.kwargs["metadata"]
         self.assertEqual(metadata["pipeline"], expected_identity)
         self.assertEqual(metadata["fast_prefix"], fast_info)
+        self.assertEqual(metadata["server_runtime"], {"memory_fraction": 0.75, "max_batch_size": 1})
         self.assertEqual(self.report.call_args.args[0]["fast_prefix"], fast_info)
+
+    def test_high_memory_fraction_with_batched_serving_logs_warning_and_records_runtime_meta(self):
+        self.fixture("pi05_libero")
+        runner_inst = SimpleNamespace(warmup=mock.Mock(return_value={"1": 0.1, "4": 0.2}))
+        batch_server_cls = mock.Mock()
+        with mock.patch("pipeline.inference.batched_server.BatchedPolicyRunner", return_value=runner_inst), \
+             mock.patch("pipeline.inference.batched_server.DynamicBatchPolicyServer", batch_server_cls), \
+             self.assertLogs(level="WARNING") as captured:
+            self.invoke("--max-batch-size", "4", "--memory-fraction", "0.75", policy_config="pi05_libero")
+        self.assertTrue(any("memory-fraction=0.75" in line for line in captured.output))
+        meta = batch_server_cls.call_args.kwargs["metadata"]
+        self.assertEqual(meta["server_runtime"], {"memory_fraction": 0.75, "max_batch_size": 4})
+        self.assertEqual(self.report.call_args.args[0]["memory_fraction"], 0.75)
 
 
 if __name__ == "__main__":

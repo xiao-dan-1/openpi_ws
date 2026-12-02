@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,84 @@ from pipeline.inference.policy_rpc import prepare_client
 
 class FatalPolicyConnectionError(BaseException):
     """Raised when policy server reconnection fails, aborting the shard immediately."""
+
+
+class FatalNonFiniteActionError(BaseException):
+    """Raised when policy server returns empty or non-finite actions, aborting immediately."""
+
+
+_MUJOCO_INSTABILITY_MARKERS = (
+    "Nan, Inf or huge value in CTRL",
+    "The simulation is unstable",
+)
+
+
+def _is_finite_nested(value):
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value))
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return False
+        return all(_is_finite_nested(item) for item in value)
+    return True
+
+
+def _validate_finite_actions(response):
+    """Raise FatalNonFiniteActionError if a response carries empty or non-finite actions."""
+    if not isinstance(response, dict) or "actions" not in response:
+        return
+    actions = response["actions"]
+    if actions is None:
+        raise FatalNonFiniteActionError("Policy server returned None actions")
+    if hasattr(actions, "size") and hasattr(actions, "dtype"):
+        import numpy as np
+
+        arr = np.asarray(actions)
+        if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+            raise FatalNonFiniteActionError("Policy server returned empty or non-finite actions")
+        return
+    if isinstance(actions, (list, tuple)):
+        if not actions or not _is_finite_nested(actions):
+            raise FatalNonFiniteActionError("Policy server returned empty or non-finite actions")
+        return
+    if isinstance(actions, (int, float)) and not isinstance(actions, bool):
+        if not math.isfinite(float(actions)):
+            raise FatalNonFiniteActionError("Policy server returned non-finite actions")
+
+
+def _extract_prompt_truncated(response):
+    """Return True if server_timing flags prompt truncation for this response."""
+    if not isinstance(response, dict):
+        return False
+    timing = response.get("server_timing")
+    return bool(isinstance(timing, dict) and timing.get("prompt_truncated", False))
+
+
+def _scan_stderr_for_instability(log_path, start_offset=0):
+    """Return the first matching MuJoCo instability warning line appended to log_path since start_offset."""
+    if log_path is None:
+        return None
+    target = Path(log_path)
+    if not target.is_file():
+        return None
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        with open(str(target), "rb") as handle:
+            if start_offset > 0:
+                handle.seek(int(start_offset))
+            chunk = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in chunk.splitlines():
+        for marker in _MUJOCO_INSTABILITY_MARKERS:
+            if marker in line:
+                return line.strip()
+    return None
 
 
 class _TrialSliceSuite:
@@ -156,6 +235,7 @@ class _ReconnectingTimedClient:
         self.rpc_samples = []
         self.client_pack_s = 0.0
         self.rpc_wait_s = 0.0
+        self.prompt_truncations = 0
 
     def _ensure_connected(self):
         if self._client is None:
@@ -198,10 +278,13 @@ class _ReconnectingTimedClient:
                 started = time.perf_counter()
                 response = client.infer(obs)
                 elapsed_s = time.perf_counter() - started
+                _validate_finite_actions(response)
                 pack_s = float(getattr(client, "last_pack_s", 0.0) or 0.0)
                 client_rtt_ms = elapsed_s * 1000.0
                 self.client_pack_s += pack_s
                 self.rpc_wait_s += max(0.0, elapsed_s - pack_s)
+                if _extract_prompt_truncated(response):
+                    self.prompt_truncations += 1
                 self.rpc_samples.append(make_rpc_sample(client_rtt_ms, response))
                 return response
             except Exception as exc:
@@ -302,12 +385,21 @@ def _trim_process_heap():
         return False
 
 
-def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="libero", default_prompt_mode="raw"):
+def _run_shard(
+    task,
+    official,
+    client,
+    evaluation_log_cls,
+    default_benchmark="libero",
+    default_prompt_mode="raw",
+    stderr_log_path=None,
+):
     shard_id = task["shard_id"]
     suite_name = task["suite"]
     task_id = int(task["task_id"])
     trial_indices = [int(i) for i in task["trial_indices"]]
     seed = int(task["seed"])
+    replan_steps = int(task.get("replan_steps", 5))
     no_videos = bool(task.get("no_videos", False))
     benchmark = task.get("benchmark") or default_benchmark
     prompt_mode = task.get("prompt_mode") or default_prompt_mode
@@ -317,6 +409,7 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
     client.rpc_samples = []
     client.client_pack_s = 0.0
     client.rpc_wait_s = 0.0
+    client.prompt_truncations = 0
     timers = {
         "env_init_s": 0.0,
         "reset_s": 0.0,
@@ -328,6 +421,15 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
     logging.getLogger().addHandler(capture)
     started = time.monotonic()
     created_envs = []
+    stderr_offset = 0
+    if stderr_log_path is not None:
+        log_target = Path(stderr_log_path)
+        if log_target.is_file():
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            stderr_offset = log_target.stat().st_size
 
     report = {
         "status": "FAIL",
@@ -336,11 +438,13 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
         "task_id": task_id,
         "trial_indices": trial_indices,
         "seed": seed,
+        "replan_steps": replan_steps,
         "no_videos": no_videos,
         "episodes_completed": 0,
         "episodes_succeeded": 0,
         "task_success_rate": None,
         "elapsed_seconds": 0.0,
+        "prompt_truncations": 0,
         "rpc_samples": [],
         "rpc_timing": None,
         "stage_timing": None,
@@ -355,9 +459,12 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
             "task_name": task.get("task_name"),
         })
     try:
+        if replan_steps < 1:
+            raise ValueError("replan_steps must be >= 1, got {}".format(replan_steps))
         eval_args = official.Args(
             host=client._host,
             port=client._port,
+            replan_steps=replan_steps,
             task_suite_name=suite_name,
             num_trials_per_task=len(trial_indices),
             seed=seed,
@@ -425,6 +532,9 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
                     )
                 )
             official.eval_libero(eval_args)
+        instability = _scan_stderr_for_instability(stderr_log_path, stderr_offset)
+        if instability is not None:
+            raise RuntimeError("MuJoCo simulation instability detected: {}".format(instability))
         if capture.errors:
             raise RuntimeError("Official evaluator logged runtime errors: {}".format(capture.errors[0]))
         if capture.total_episodes != len(trial_indices) or capture.success_rate is None:
@@ -470,7 +580,7 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
         )
         if benchmark == "libero_plus":
             report["step_count"] = timers["step_count"]
-    except (Exception, FatalPolicyConnectionError) as error:
+    except (Exception, FatalPolicyConnectionError, FatalNonFiniteActionError) as error:
         raw_elapsed = time.monotonic() - started
         accounted = (
             timers["env_init_s"]
@@ -496,6 +606,7 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
     finally:
         logging.getLogger().removeHandler(capture)
         report["runtime_errors"] = capture.errors
+        report["prompt_truncations"] = int(getattr(client, "prompt_truncations", 0) or 0)
         for env in created_envs:
             close_fn = getattr(env, "close", None)
             if callable(close_fn):
@@ -515,6 +626,7 @@ def _run_shard(task, official, client, evaluation_log_cls, default_benchmark="li
         "status": report["status"],
         "episodes_completed": report["episodes_completed"],
         "episodes_succeeded": report["episodes_succeeded"],
+        "prompt_truncations": report["prompt_truncations"],
         "elapsed_seconds": report["elapsed_seconds"],
         "error": report.get("error"),
     }
@@ -590,7 +702,13 @@ def main(argv=None):
                 continue
             task = json.loads(line)
             if args.benchmark == "libero" and args.prompt_mode == "raw" and "benchmark" not in task:
-                ack = _run_shard(task, official, client, EvaluationLog)
+                ack = _run_shard(
+                    task,
+                    official,
+                    client,
+                    EvaluationLog,
+                    stderr_log_path=args.log_file,
+                )
             else:
                 ack = _run_shard(
                     task,
@@ -599,6 +717,7 @@ def main(argv=None):
                     EvaluationLog,
                     default_benchmark=args.benchmark,
                     default_prompt_mode=args.prompt_mode,
+                    stderr_log_path=args.log_file,
                 )
             ipc_out.write(json.dumps(ack) + "\n")
             ipc_out.flush()

@@ -33,6 +33,15 @@ class FastPrefixTests(unittest.TestCase):
         long_out = tok({"prompt": "a" * 40})
         self.assertEqual(long_out["tokenized_prompt"].shape, (16,))
         self.assertTrue(bool(np.all(long_out["tokenized_prompt_mask"])))
+        self.assertTrue(tok.last_truncated)
+        self.assertEqual(tok.last_token_len, 42)
+        tok({"prompt": "a" * 40})
+        tok({"prompt": "b" * 30})
+        stats = tok.truncation_stats()
+        self.assertEqual(stats["max_len"], 16)
+        self.assertEqual(stats["truncated_calls"], 3)
+        self.assertEqual(stats["truncated_unique_prompts"], 2)
+        self.assertEqual(stats["max_seen_token_len"], 42)
 
     def test_prune_masked_cameras_drops_inactive_and_rejects_active(self):
         pruner = fast_prefix._PruneMaskedCameras(("base_0_rgb", "left_wrist_0_rgb"))
@@ -124,6 +133,54 @@ class FastPrefixTests(unittest.TestCase):
         out = runner.infer_batch([obs])
         self.assertEqual(seen_dtypes, [jnp.uint8])
         self.assertEqual(out[0]["actions"].shape, (10, 7))
+
+    def test_runner_flags_prompt_truncation_in_server_timing(self):
+        tok = fast_prefix._CachedTokenizePrompt(_FakeSentencePiece(), max_len=16)
+
+        def input_transform(obs):
+            tokenized = tok({"prompt": obs["prompt"]})
+            return {
+                "state": np.asarray(obs["observation/state"], dtype=np.float32),
+                "image": {
+                    "base_0_rgb": np.asarray(obs["observation/image"], dtype=np.uint8),
+                    "left_wrist_0_rgb": np.asarray(obs["observation/wrist_image"], dtype=np.uint8),
+                },
+                "image_mask": {
+                    "base_0_rgb": np.True_,
+                    "left_wrist_0_rgb": np.True_,
+                },
+                "tokenized_prompt": tokenized["tokenized_prompt"],
+                "tokenized_prompt_mask": tokenized["tokenized_prompt_mask"],
+            }
+
+        def fused_sample(rng, batched_inputs, *, num_steps=10, noise=None):
+            del rng, batched_inputs, num_steps
+            return noise[:, :, :7]
+
+        policy = types.SimpleNamespace(
+            _model=types.SimpleNamespace(action_horizon=10, action_dim=7),
+            _input_transform=input_transform,
+            _output_transform=lambda out: {"actions": np.asarray(out["actions"], dtype=np.float32)},
+            _sample_actions=fused_sample,
+            _sample_actions_from_dict=fused_sample,
+            _sample_kwargs={"num_steps": 10},
+            _fast_prefix_tokenizer=tok,
+            _rng=jax.random.key(0),
+            _is_pytorch_model=False,
+        )
+        runner = batched_server.BatchedPolicyRunner(policy, max_batch_size=2)
+        base_obs = {
+            "observation/state": np.zeros(8, dtype=np.float32),
+            "observation/image": np.zeros((4, 4, 3), dtype=np.uint8),
+            "observation/wrist_image": np.zeros((4, 4, 3), dtype=np.uint8),
+        }
+        out = runner.infer_batch([
+            {**base_obs, "prompt": "short"},
+            {**base_obs, "prompt": "very_long_prompt_" + ("x" * 30)},
+        ])
+        self.assertNotIn("prompt_truncated", out[0]["server_timing"])
+        self.assertTrue(out[1]["server_timing"]["prompt_truncated"])
+        self.assertGreater(out[1]["server_timing"]["prompt_token_len"], 16)
 
 
 if __name__ == "__main__":

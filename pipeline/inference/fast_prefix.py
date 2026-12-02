@@ -14,6 +14,11 @@ class _CachedTokenizePrompt:
 
         self._sp = sp_processor
         self._max_len = int(max_len)
+        self._truncated_calls = 0
+        self._truncated_prompts = set()
+        self._max_seen_token_len = 0
+        self.last_truncated = False
+        self.last_token_len = 0
 
         @functools.lru_cache(maxsize=256)
         def _encode_cached(prompt):
@@ -37,12 +42,21 @@ class _CachedTokenizePrompt:
             mask_arr = np.asarray(mask)
             tok_arr.setflags(write=False)
             mask_arr.setflags(write=False)
-            return tok_arr, mask_arr
+            return tok_arr, mask_arr, tokens_len
 
         self._encode_cached = _encode_cached
 
     def cache_info(self):
         return self._encode_cached.cache_info()
+
+    def truncation_stats(self):
+        """Return cumulative prompt truncation statistics observed by this tokenizer."""
+        return {
+            "max_len": self._max_len,
+            "truncated_calls": self._truncated_calls,
+            "truncated_unique_prompts": len(self._truncated_prompts),
+            "max_seen_token_len": self._max_seen_token_len,
+        }
 
     def __call__(self, data):
         data = dict(data)
@@ -51,7 +65,14 @@ class _CachedTokenizePrompt:
             raise ValueError("Prompt is required")
         if not isinstance(prompt, str):
             prompt = prompt.item()
-        tokens, token_masks = self._encode_cached(prompt)
+        tokens, token_masks, tokens_len = self._encode_cached(prompt)
+        self.last_token_len = tokens_len
+        self.last_truncated = tokens_len > self._max_len
+        self._max_seen_token_len = max(self._max_seen_token_len, tokens_len)
+        if self.last_truncated:
+            self._truncated_calls += 1
+            if len(self._truncated_prompts) < 256:
+                self._truncated_prompts.add(prompt)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
 
 
@@ -223,19 +244,20 @@ def apply_fast_prefix(
         raise ValueError("Policy _input_transform does not expose a CompositeTransform sequence")
 
     new_transforms = []
-    replaced_tokenizer = False
+    cached_tokenizer = None
     for tf in old_transforms:
         if isinstance(tf, _transforms.TokenizePrompt):
             if tf.discrete_state_input:
                 raise ValueError("fast-prefix inference requires discrete_state_input=False")
-            new_transforms.append(_CachedTokenizePrompt(tf.tokenizer._tokenizer, max_len=max_len))
-            replaced_tokenizer = True
+            cached_tokenizer = _CachedTokenizePrompt(tf.tokenizer._tokenizer, max_len=max_len)
+            new_transforms.append(cached_tokenizer)
         else:
             new_transforms.append(tf)
-    if not replaced_tokenizer:
+    if cached_tokenizer is None:
         raise ValueError("Could not locate TokenizePrompt in policy _input_transform")
     new_transforms.append(_PruneMaskedCameras(cameras))
     policy._input_transform = _transforms.compose(new_transforms)
+    policy._fast_prefix_tokenizer = cached_tokenizer
 
     fast_module = _build_fast_prefix_module(policy._model, cameras)
     policy._sample_actions = nnx_utils.module_jit(fast_module.sample_actions)

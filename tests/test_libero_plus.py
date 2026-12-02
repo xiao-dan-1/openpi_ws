@@ -596,6 +596,127 @@ class LiberoPlusTests(unittest.TestCase):
             got_z256 = fake_mod.zoom_blur(img256, severity=sev)
             self.assertEqual(float(np.max(np.abs(ref_z256 - got_z256))), 0.0, msg=f"zoom_blur 256 mismatch sev={sev}")
 
+    def test_worker_detects_mujoco_instability_stderr_and_truncation_counts(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            stderr_log = root / "worker_0.log"
+            stderr_log.write_text("earlier benign line\n", encoding="utf-8")
+
+            mode_log = {"env_calls": [], "prompts": [], "videos": []}
+            official = _make_fake_evaluator(mode_log)
+            orig_eval = official.eval_libero
+
+            def unstable_eval(args):
+                with open(stderr_log, "a", encoding="utf-8") as fh:
+                    fh.write("WARNING: Nan, Inf or huge value in CTRL at ACTUATOR 0. The simulation is unstable.\n")
+                return orig_eval(args)
+
+            official.eval_libero = unstable_eval
+            client = types.SimpleNamespace(
+                _host="127.0.0.1",
+                _port=8000,
+                rpc_samples=[],
+                client_pack_s=0.0,
+                rpc_wait_s=0.0,
+                prompt_truncations=2,
+            )
+            shard_json = root / "shard_unstable.json"
+            task = {
+                "shard_id": "task_00_trials_00_00",
+                "suite": "libero_spatial",
+                "task_id": 0,
+                "trial_indices": [0],
+                "seed": 7,
+                "replan_steps": 10,
+                "no_videos": True,
+                "video_dir": str(root / "videos_u"),
+                "shard_result_path": str(shard_json),
+                "benchmark": "libero_plus",
+                "prompt_mode": "raw",
+            }
+            ack = eval_worker._run_shard(
+                task,
+                official,
+                client,
+                eval_libero.EvaluationLog,
+                stderr_log_path=stderr_log,
+            )
+            self.assertEqual(ack["status"], "FAIL")
+            self.assertIn("MuJoCo simulation instability detected", ack["error"])
+            saved = json.loads(shard_json.read_text(encoding="utf-8"))
+            self.assertEqual(saved["replan_steps"], 10)
+            self.assertEqual(saved["status"], "FAIL")
+
+            # Verify truncation telemetry counts from _ReconnectingTimedClient flow into shard report.
+            class _TruncatingInner:
+                def __init__(self, _h, _p):
+                    pass
+
+                def infer(self, _obs):
+                    return {
+                        "actions": [[0.0] * 7] * 10,
+                        "server_timing": {"infer_ms": 8.0, "prompt_truncated": True, "prompt_token_len": 60},
+                    }
+
+            recon = eval_worker._ReconnectingTimedClient(_TruncatingInner, "127.0.0.1", 8000)
+
+            def eval_with_client(args):
+                recon.infer({})
+                return orig_eval(args)
+
+            official.eval_libero = eval_with_client
+            stderr_clean = root / "worker_clean.log"
+            stderr_clean.write_text("", encoding="utf-8")
+            shard_clean = root / "shard_clean.json"
+            task_clean = {**task, "shard_result_path": str(shard_clean)}
+            ack_clean = eval_worker._run_shard(
+                task_clean,
+                official,
+                recon,
+                eval_libero.EvaluationLog,
+                stderr_log_path=stderr_clean,
+            )
+            self.assertEqual(ack_clean["status"], "PASS")
+            self.assertEqual(ack_clean["prompt_truncations"], 1)
+            self.assertEqual(json.loads(shard_clean.read_text(encoding="utf-8"))["prompt_truncations"], 1)
+
+    def test_single_gpu_runner_syntax_and_dry_run_presets(self):
+        script = WORKSPACE / "scripts/run_eval_single_gpu.sh"
+        self.assertTrue(script.is_file())
+        syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+
+        for preset, expected_fragments in (
+            ("l1-libero", ["--benchmark libero", "--suite libero_spatial", "--trials 5", "--replan-steps 5"]),
+            ("l1-plus", ["--benchmark libero_plus", "--sample-per-category 1", "--replan-steps 10"]),
+            ("l2-dev", ["--benchmark libero_plus", "--sample-per-category 5", "--replan-steps 10"]),
+            ("l3-libero", ["--benchmark libero", "--suites libero_spatial libero_object libero_goal libero_10", "--trials 50"]),
+        ):
+            with self.subTest(preset=preset):
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(script),
+                        "--preset",
+                        preset,
+                        "--checkpoint",
+                        "openpi_cache/openpi-assets/checkpoints/pi05_libero",
+                        "--output-dir",
+                        "/tmp/test_dry_out",
+                        "--dry-run",
+                    ],
+                    cwd=str(WORKSPACE),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn("--memory-fraction 0.60", proc.stdout)
+                self.assertIn("--max-batch-size 4", proc.stdout)
+                self.assertIn("--fast-max-token-len 80", proc.stdout)
+                self.assertIn("--render-backend egl", proc.stdout)
+                for fragment in expected_fragments:
+                    self.assertIn(fragment, proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

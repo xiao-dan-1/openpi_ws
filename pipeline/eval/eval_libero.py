@@ -22,6 +22,11 @@ from unittest.mock import patch
 from pipeline.common.config import WORKSPACE
 from pipeline.common.metrics import make_rpc_sample, summarize_rpc_samples
 from pipeline.common.reporting import artifact_directory, emit_report
+from pipeline.eval.eval_worker import (
+    FatalNonFiniteActionError,
+    _extract_prompt_truncated,
+    _validate_finite_actions,
+)
 from pipeline.eval.libero_plus import (
     BENCHMARK_CHOICES,
     PROMPT_MODE_CHOICES,
@@ -233,6 +238,8 @@ def main():
                         help="Skip MP4 rollout video encoding during evaluation")
     parser.add_argument("--shard-timeout-s", type=float, default=1800.0,
                         help="Per-shard IPC timeout in seconds when using pooled workers (default: %(default)s)")
+    parser.add_argument("--replan-steps", type=int, default=5,
+                        help="Action chunk steps executed before re-querying policy (default: 5; e.g. 10 for dev)")
     parser.add_argument("--seed", type=int, default=7)
     add_runtime_arguments(parser)
     parser.add_argument("--output-dir", type=Path,
@@ -277,6 +284,8 @@ def main():
         parser.error("shard-trials must be >= 1")
     if args.shard_timeout_s <= 0:
         parser.error("shard-timeout-s must be > 0")
+    if args.replan_steps < 1:
+        parser.error("--replan-steps must be >= 1")
     if args.resume and args.output_dir is None:
         parser.error("--resume requires --output-dir")
     dispatch_simulation(parser, args, module="pipeline.eval.eval_libero", workspace=WORKSPACE)
@@ -445,15 +454,25 @@ def build_multi_suite_shards(
     return shards, step
 
 
-def _is_valid_resumed_shard(data, shard, suite, seed, benchmark="libero", prompt_mode="raw"):
+def _is_valid_resumed_shard(
+    data,
+    shard,
+    suite,
+    seed,
+    benchmark="libero",
+    prompt_mode="raw",
+    replan_steps=5,
+):
     if not isinstance(data, dict):
         return False
     expected_len = len(shard["trial_indices"])
+    recorded_replan = 5 if "replan_steps" not in data else data.get("replan_steps")
     base_ok = (
         data.get("status") == "PASS"
         and data.get("shard_id") == shard["shard_id"]
         and data.get("suite") == suite
         and data.get("seed") == seed
+        and recorded_replan == int(replan_steps)
         and data.get("task_id") == shard["task_id"]
         and data.get("trial_indices") == shard["trial_indices"]
         and data.get("episodes_completed") == expected_len
@@ -467,6 +486,50 @@ def _is_valid_resumed_shard(data, shard, suite, seed, benchmark="libero", prompt
             and data.get("perturbation") == shard.get("perturbation")
         )
     return True
+
+
+def _check_server_preflight_warnings(
+    metadata,
+    *,
+    benchmark="libero",
+    prompt_mode="raw",
+    render_backend="osmesa",
+    workers=1,
+):
+    warnings = []
+    if not isinstance(metadata, dict):
+        return warnings
+    fast_prefix = metadata.get("fast_prefix")
+    if benchmark == "libero_plus" and isinstance(fast_prefix, dict) and fast_prefix.get("enabled"):
+        max_token_len = fast_prefix.get("max_token_len")
+        if isinstance(max_token_len, int) and not isinstance(max_token_len, bool) and max_token_len < 64:
+            msg = (
+                "Server fast-prefix max_token_len={} (< 64) with benchmark=libero_plus (prompt_mode={}) "
+                "may truncate long prompts; recommend --fast-max-token-len 80."
+            ).format(max_token_len, prompt_mode)
+            logging.warning(msg)
+            warnings.append(msg)
+    server_runtime = metadata.get("server_runtime")
+    if render_backend == "egl" and isinstance(server_runtime, dict):
+        mem_frac = server_runtime.get("memory_fraction")
+        max_bs = server_runtime.get("max_batch_size")
+        if isinstance(mem_frac, (int, float)) and not isinstance(mem_frac, bool) and float(mem_frac) > 0.65:
+            msg = (
+                "Co-located render_backend=egl (workers={}) with server memory_fraction={:.2f} (> 0.65, max_batch_size={}) "
+                "risks CUDA OOM on 24 GB GPUs; recommend --memory-fraction 0.60."
+            ).format(workers, float(mem_frac), max_bs)
+            logging.warning(msg)
+            warnings.append(msg)
+    return warnings
+
+
+def _count_prompt_truncations(shards, shard_reports):
+    total = 0
+    for shard in shards:
+        data = shard_reports.get(shard["global_shard_id"])
+        if isinstance(data, dict):
+            total += int(data.get("prompt_truncations") or 0)
+    return total
 
 
 def _atomic_write_json(path, payload):
@@ -493,7 +556,15 @@ def _build_worker_env(render_backend, benchmark="libero"):
     return child_env
 
 
-def _load_resumed_and_pending_shards(shards, shard_path_fn, seed, resume, benchmark="libero", prompt_mode="raw"):
+def _load_resumed_and_pending_shards(
+    shards,
+    shard_path_fn,
+    seed,
+    resume,
+    benchmark="libero",
+    prompt_mode="raw",
+    replan_steps=5,
+):
     shard_reports = {}
     resumed_keys = []
     pending_shards = []
@@ -506,7 +577,13 @@ def _load_resumed_and_pending_shards(shards, shard_path_fn, seed, resume, benchm
             except ValueError:
                 existing = None
             if _is_valid_resumed_shard(
-                existing, shard, shard["suite"], seed, benchmark=benchmark, prompt_mode=prompt_mode
+                existing,
+                shard,
+                shard["suite"],
+                seed,
+                benchmark=benchmark,
+                prompt_mode=prompt_mode,
+                replan_steps=replan_steps,
             ):
                 shard_reports[key] = existing
                 resumed_keys.append(key)
@@ -584,6 +661,7 @@ def _execute_shard_pool(
                     "task_id": shard["task_id"],
                     "trial_indices": shard["trial_indices"],
                     "seed": args.seed,
+                    "replan_steps": getattr(args, "replan_steps", 5),
                     "no_videos": args.no_videos,
                     "video_dir": str(video_dir),
                     "shard_result_path": str(shard_path),
@@ -768,10 +846,14 @@ def _validate_resume_manifest(
     normalized_perts=None,
     sample_per_category=None,
     task_id=None,
+    replan_steps=5,
 ):
     for key, value in base_pairs:
         if existing_manifest.get(key) != value:
             raise ValueError(f"Resume configuration differs for {key}: {existing_manifest.get(key)} != {value}")
+    recorded_replan = 5 if "replan_steps" not in existing_manifest else existing_manifest.get("replan_steps")
+    if recorded_replan != int(replan_steps):
+        raise ValueError(f"Resume configuration differs for replan_steps: {recorded_replan} != {replan_steps}")
     if benchmark == "libero_plus" or "benchmark" in existing_manifest:
         recorded_benchmark = existing_manifest.get("benchmark", "libero")
         if recorded_benchmark != benchmark:
@@ -804,7 +886,15 @@ def run_pooled_evaluation(args, output):
 
     benchmark = getattr(args, "benchmark", "libero") or "libero"
     prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    replan_steps = int(getattr(args, "replan_steps", 5))
     sample_per_category = getattr(args, "sample_per_category", None)
+    _check_server_preflight_warnings(
+        metadata,
+        benchmark=benchmark,
+        prompt_mode=prompt_mode,
+        render_backend=args.render_backend,
+        workers=args.workers,
+    )
     selected_tasks = None
     normalized_perts = None
     if benchmark == "libero_plus":
@@ -835,6 +925,7 @@ def run_pooled_evaluation(args, output):
             normalized_perts=normalized_perts,
             sample_per_category=sample_per_category,
             task_id=args.task_id,
+            replan_steps=replan_steps,
         )
 
     if benchmark == "libero_plus":
@@ -862,6 +953,7 @@ def run_pooled_evaluation(args, output):
             "task_id": args.task_id,
             "trials_per_task": args.trials,
             "seed": args.seed,
+            "replan_steps": replan_steps,
             "shard_trials": effective_shard_trials,
             "pipeline_identity": metadata.get("pipeline"),
         }
@@ -879,7 +971,7 @@ def run_pooled_evaluation(args, output):
     videos_out_dir_fn = lambda _s: output / "videos"
 
     shard_reports, resumed_ids, pending_shards = _load_resumed_and_pending_shards(
-        shards, shard_path_fn, args.seed, args.resume, benchmark=benchmark, prompt_mode=prompt_mode
+        shards, shard_path_fn, args.seed, args.resume, benchmark=benchmark, prompt_mode=prompt_mode, replan_steps=replan_steps
     )
     effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
     report = {
@@ -891,6 +983,7 @@ def run_pooled_evaluation(args, output):
         "task_id": args.task_id,
         "trials_per_task": args.trials,
         "seed": args.seed,
+        "replan_steps": replan_steps,
         "render_backend": args.render_backend,
         "workers": effective_workers if effective_workers > 0 else args.workers,
         "no_videos": args.no_videos,
@@ -932,6 +1025,14 @@ def run_pooled_evaluation(args, output):
         if stage_totals:
             report["stage_timing"] = stage_totals
         report["shards_summary"] = shards_summary
+        prompt_truncations = _count_prompt_truncations(shards, shard_reports)
+        report["prompt_truncations"] = prompt_truncations
+        if prompt_truncations > 0:
+            logging.warning(
+                "Observed %d prompt truncation(s) across %s; consider increasing --fast-max-token-len.",
+                prompt_truncations,
+                args.suite,
+            )
 
         if worker_errors or failed_shards:
             detail = worker_errors[0] if worker_errors else f"Failed shards: {failed_shards}"
@@ -967,7 +1068,15 @@ def run_multi_suite_evaluation(args, output):
     effective_schedule = args.schedule or "lpt"
     benchmark = getattr(args, "benchmark", "libero") or "libero"
     prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    replan_steps = int(getattr(args, "replan_steps", 5))
     sample_per_category = getattr(args, "sample_per_category", None)
+    _check_server_preflight_warnings(
+        metadata,
+        benchmark=benchmark,
+        prompt_mode=prompt_mode,
+        render_backend=args.render_backend,
+        workers=args.workers,
+    )
     selected_tasks = None
     normalized_perts = None
     if benchmark == "libero_plus":
@@ -996,6 +1105,7 @@ def run_multi_suite_evaluation(args, output):
             prompt_mode=prompt_mode,
             normalized_perts=normalized_perts,
             sample_per_category=sample_per_category,
+            replan_steps=replan_steps,
         )
 
     if benchmark == "libero_plus":
@@ -1017,6 +1127,7 @@ def run_multi_suite_evaluation(args, output):
             "suites": suites,
             "trials_per_task": args.trials,
             "seed": args.seed,
+            "replan_steps": replan_steps,
             "schedule": effective_schedule,
             "shard_trials": effective_shard_trials,
             "pipeline_identity": metadata.get("pipeline"),
@@ -1035,7 +1146,7 @@ def run_multi_suite_evaluation(args, output):
     videos_out_dir_fn = lambda s: output / s["suite"] / "videos"
 
     shard_reports, resumed_keys, pending_shards = _load_resumed_and_pending_shards(
-        shards, shard_path_fn, args.seed, args.resume, benchmark=benchmark, prompt_mode=prompt_mode
+        shards, shard_path_fn, args.seed, args.resume, benchmark=benchmark, prompt_mode=prompt_mode, replan_steps=replan_steps
     )
     resumed_set = set(resumed_keys)
     effective_workers = min(args.workers, len(pending_shards)) if pending_shards else 0
@@ -1049,6 +1160,7 @@ def run_multi_suite_evaluation(args, output):
         "schedule": effective_schedule,
         "trials_per_task": args.trials,
         "seed": args.seed,
+        "replan_steps": replan_steps,
         "render_backend": args.render_backend,
         "workers": effective_workers if effective_workers > 0 else args.workers,
         "no_videos": args.no_videos,
@@ -1123,6 +1235,7 @@ def run_multi_suite_evaluation(args, output):
                 "task_id": None,
                 "trials_per_task": args.trials,
                 "seed": args.seed,
+                "replan_steps": replan_steps,
                 "render_backend": args.render_backend,
                 "workers": root_report["workers"],
                 "no_videos": args.no_videos,
@@ -1134,6 +1247,7 @@ def run_multi_suite_evaluation(args, output):
                 "shared_pool_elapsed_seconds": pool_elapsed,
                 "rpc_timing": suite_rpc_timing,
                 "shards_summary": suite_shards_summary,
+                "prompt_truncations": _count_prompt_truncations(suite_shards, shard_reports),
                 "episodes_completed": suite_completed,
                 "episodes_succeeded": suite_succeeded,
                 "task_success_rate": (suite_succeeded / suite_completed) if suite_completed > 0 else None,
@@ -1189,6 +1303,14 @@ def run_multi_suite_evaluation(args, output):
             "failed": len(all_failed_shards),
             "shard_trials": effective_shard_trials,
         }
+        root_prompt_truncations = _count_prompt_truncations(shards, shard_reports)
+        root_report["prompt_truncations"] = root_prompt_truncations
+        if root_prompt_truncations > 0:
+            logging.warning(
+                "Observed %d prompt truncation(s) across %s; consider increasing --fast-max-token-len.",
+                root_prompt_truncations,
+                ",".join(suites),
+            )
 
         if worker_errors or all_failed_shards:
             detail = worker_errors[0] if worker_errors else f"Failed shards: {all_failed_shards}"
@@ -1226,6 +1348,7 @@ def run_multi_suite_evaluation(args, output):
 def run_evaluation(args, output):
     benchmark = getattr(args, "benchmark", "libero") or "libero"
     prompt_mode = getattr(args, "prompt_mode", "raw") or "raw"
+    replan_steps = int(getattr(args, "replan_steps", 5))
     sample_per_category = getattr(args, "sample_per_category", None)
     selected_specs = None
     normalized_perts = None
@@ -1240,9 +1363,17 @@ def run_evaluation(args, output):
 
     logging.basicConfig(level=logging.INFO, force=True)
     metadata = read_server_metadata(args.host, args.port)
+    _check_server_preflight_warnings(
+        metadata,
+        benchmark=benchmark,
+        prompt_mode=prompt_mode,
+        render_backend=args.render_backend,
+        workers=1,
+    )
     capture = EvaluationLog()
     logging.getLogger().addHandler(capture)
     started = time.monotonic()
+    truncations = {"count": 0}
     report = {
         "status": "FAIL",
         "host": args.host,
@@ -1252,9 +1383,11 @@ def run_evaluation(args, output):
         "task_id": args.task_id,
         "trials_per_task": args.trials,
         "seed": args.seed,
+        "replan_steps": replan_steps,
         "render_backend": args.render_backend,
         "workers": 1,
         "no_videos": args.no_videos,
+        "prompt_truncations": 0,
         "output_dir": str(output) if args.output_dir is not None else None,
     }
     if benchmark == "libero_plus":
@@ -1274,6 +1407,7 @@ def run_evaluation(args, output):
         eval_args = official.Args(
             host=args.host,
             port=args.port,
+            replan_steps=replan_steps,
             task_suite_name=args.suite,
             num_trials_per_task=args.trials,
             seed=args.seed,
@@ -1338,6 +1472,9 @@ def run_evaluation(args, output):
                             infer_started = time.perf_counter()
                             response = inner.infer(obs)
                             client_rtt_ms = (time.perf_counter() - infer_started) * 1000.0
+                            _validate_finite_actions(response)
+                            if _extract_prompt_truncated(response):
+                                truncations["count"] += 1
                             rpc_samples.append(make_rpc_sample(client_rtt_ms, response))
                             return response
 
@@ -1374,12 +1511,18 @@ def run_evaluation(args, output):
             episodes_per_min=episodes_per_min,
             scope="Evaluation completed; PASS describes execution, not policy quality",
         )
-    except Exception as error:
+    except (Exception, FatalNonFiniteActionError) as error:
         report["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
         logging.getLogger().removeHandler(capture)
         report["runtime_errors"] = capture.errors
+        report["prompt_truncations"] = truncations["count"]
+        if truncations["count"] > 0:
+            logging.warning(
+                "Observed %d prompt truncation(s) during evaluation; consider increasing --fast-max-token-len.",
+                truncations["count"],
+            )
         emit_report(report, output / "result.json" if args.output_dir is not None else None)
 
 

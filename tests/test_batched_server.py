@@ -324,6 +324,35 @@ class BatchedServerTests(unittest.TestCase):
         self.assertEqual(out[0]["server_timing"]["padded_batch_size"], 4)
         self.assertEqual(sampler._cache_size(), cache_after_warmup)
 
+    def test_non_finite_output_rejected_with_per_item_isolation(self):
+        policy = _make_fake_policy(seed=17)
+
+        def flaky_output_transform(out):
+            actions = np.asarray(out["actions"], dtype=np.float32)
+            state_val = float(np.asarray(out["state"])[0])
+            if state_val < 0:
+                actions = actions.copy()
+                actions[0, 0] = np.nan
+            elif state_val > 5:
+                actions = actions.copy()
+                actions[0, 0] = np.inf
+            return {"actions": actions}
+
+        policy._output_transform = flaky_output_transform
+        runner = batched_server.BatchedPolicyRunner(policy, max_batch_size=4)
+        pairs = runner.infer_batch_isolated([
+            _sample_obs(-1.0),
+            _sample_obs(1.0),
+            _sample_obs(6.0),
+        ])
+        self.assertIsNone(pairs[0][0])
+        self.assertIsInstance(pairs[0][1], ValueError)
+        self.assertIn("non-finite", str(pairs[0][1]))
+        self.assertIsNone(pairs[1][1])
+        self.assertTrue(np.all(np.isfinite(pairs[1][0]["actions"])))
+        self.assertIsNone(pairs[2][0])
+        self.assertIsInstance(pairs[2][1], ValueError)
+
 
 if __name__ == "__main__":
     unittest.main()
