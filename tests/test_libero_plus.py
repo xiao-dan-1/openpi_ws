@@ -713,12 +713,32 @@ class LiberoPlusTests(unittest.TestCase):
                 self.assertIn(f"XDG_CACHE_HOME={WORKSPACE / '.cache'}", proc.stdout)
                 self.assertIn(f"CUDA_CACHE_PATH={WORKSPACE / '.cache/nv/ComputeCache'}", proc.stdout)
                 self.assertIn("--memory-fraction 0.60", proc.stdout)
-                self.assertIn("--merge-lora", proc.stdout)
+                self.assertNotIn("--merge-lora", proc.stdout)
                 self.assertIn("--max-batch-size 4", proc.stdout)
                 self.assertIn("--fast-max-token-len 80", proc.stdout)
                 self.assertIn("--render-backend egl", proc.stdout)
                 for fragment in expected_fragments:
                     self.assertIn(fragment, proc.stdout)
+
+        with_merge = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--preset",
+                "l1-libero",
+                "--merge-lora",
+                "--checkpoint",
+                "openpi_cache/openpi-assets/checkpoints/pi05_libero",
+                "--output-dir",
+                "/tmp/test_dry_out_merge",
+                "--dry-run",
+            ],
+            cwd=str(WORKSPACE),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(with_merge.returncode, 0, msg=with_merge.stderr)
+        self.assertIn("--merge-lora", with_merge.stdout)
 
         no_merge = subprocess.run(
             [
@@ -726,6 +746,7 @@ class LiberoPlusTests(unittest.TestCase):
                 str(script),
                 "--preset",
                 "l1-libero",
+                "--merge-lora",
                 "--no-merge-lora",
                 "--checkpoint",
                 "openpi_cache/openpi-assets/checkpoints/pi05_libero",

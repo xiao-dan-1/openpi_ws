@@ -16,7 +16,7 @@ MAX_BATCH_SIZE="4"
 BATCH_TIMEOUT_MS="10"
 FAST_PREFIX="1"
 FAST_MAX_TOKEN_LEN="80"
-MERGE_LORA="1"
+MERGE_LORA="0"
 
 BENCHMARK=""
 SUITE=""
@@ -73,7 +73,7 @@ Single-GPU Server & Runtime Defaults:
   --fast-prefix               Enable fast-prefix inference (default: on)
   --no-fast-prefix            Disable fast-prefix inference
   --fast-max-token-len <int>  Fast-prefix max_token_len (default: 80)
-  --merge-lora                Merge LoRA weights in memory before warmup (default: on)
+  --merge-lora                Merge LoRA weights in memory before warmup (default: off)
   --no-merge-lora             Disable in-memory LoRA weight merging
 
 Evaluator Options (override preset values):
