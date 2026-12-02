@@ -370,6 +370,14 @@ class ServePolicyTests(unittest.TestCase):
         self.assertEqual(meta["server_runtime"], {"memory_fraction": 0.75, "max_batch_size": 4})
         self.assertEqual(self.report.call_args.args[0]["memory_fraction"], 0.75)
 
+    def test_default_compile_cache_stays_inside_workspace(self):
+        self.fixture("pi05_libero")
+        os.environ.pop("JAX_COMPILATION_CACHE_DIR", None)
+        self.invoke(policy_config="pi05_libero")
+        expected = str((self.root / ".cache/jax").resolve())
+        self.assertEqual(self.report.call_args.args[0]["compile_cache_dir"], expected)
+        self.assertEqual(os.environ["JAX_COMPILATION_CACHE_DIR"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

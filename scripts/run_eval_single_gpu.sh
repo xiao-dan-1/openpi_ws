@@ -336,7 +336,8 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
 fi
 
 LOCAL_TMPDIR="${WORKSPACE}/.tmp"
-JAX_CACHE_DIR="${WORKSPACE}/.cache/jax"
+CACHE_ROOT="${WORKSPACE}/.cache"
+JAX_CACHE_DIR="${CACHE_ROOT}/jax"
 
 SERVER_CMD=(
     "${PYTHON_BIN}" -B -u -m pipeline.inference.serve_policy
@@ -393,6 +394,8 @@ fi
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "WORKSPACE=${WORKSPACE}"
     echo "TMPDIR=${LOCAL_TMPDIR}"
+    echo "XDG_CACHE_HOME=${CACHE_ROOT}"
+    echo "CUDA_CACHE_PATH=${CACHE_ROOT}/nv/ComputeCache"
     echo "JAX_COMPILATION_CACHE_DIR=${JAX_CACHE_DIR}"
     printf 'SERVER_CMD:'
     printf ' %q' "${SERVER_CMD[@]}"
@@ -403,10 +406,26 @@ if [[ "${DRY_RUN}" == "1" ]]; then
     exit 0
 fi
 
-mkdir -p "${LOCAL_TMPDIR}" "${JAX_CACHE_DIR}"
+mkdir -p \
+    "${LOCAL_TMPDIR}" \
+    "${JAX_CACHE_DIR}" \
+    "${CACHE_ROOT}/nv/ComputeCache" \
+    "${CACHE_ROOT}/nvidia" \
+    "${CACHE_ROOT}/mesa_shader_cache" \
+    "${CACHE_ROOT}/matplotlib" \
+    "${CACHE_ROOT}/torch" \
+    "${CACHE_ROOT}/huggingface"
 export TMPDIR="${LOCAL_TMPDIR}"
 export TEMP="${LOCAL_TMPDIR}"
 export TMP="${LOCAL_TMPDIR}"
+export XDG_CACHE_HOME="${CACHE_ROOT}"
+export CUDA_CACHE_PATH="${CACHE_ROOT}/nv/ComputeCache"
+export __GL_SHADER_DISK_CACHE_PATH="${CACHE_ROOT}/nvidia"
+export MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa_shader_cache"
+export MPLCONFIGDIR="${CACHE_ROOT}/matplotlib"
+export TORCH_HOME="${CACHE_ROOT}/torch"
+export HF_HOME="${CACHE_ROOT}/huggingface"
+export OPENPI_DATA_HOME="${WORKSPACE}/openpi_cache"
 
 if [[ "${RESUME}" != "1" && -e "${OUTPUT_DIR}" ]]; then
     echo "Error: output directory '${OUTPUT_DIR}' already exists (pass --resume or pick a fresh path)" >&2

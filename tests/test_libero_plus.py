@@ -710,6 +710,8 @@ class LiberoPlusTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn(f"XDG_CACHE_HOME={WORKSPACE / '.cache'}", proc.stdout)
+                self.assertIn(f"CUDA_CACHE_PATH={WORKSPACE / '.cache/nv/ComputeCache'}", proc.stdout)
                 self.assertIn("--memory-fraction 0.60", proc.stdout)
                 self.assertIn("--max-batch-size 4", proc.stdout)
                 self.assertIn("--fast-max-token-len 80", proc.stdout)

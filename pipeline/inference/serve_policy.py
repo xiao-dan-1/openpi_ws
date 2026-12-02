@@ -3,6 +3,7 @@ import argparse
 import dataclasses
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -170,7 +171,7 @@ def main():
     parser.add_argument("--max-queue-size", type=int, default=64,
                         help="Maximum pending request queue size for backpressure when --max-batch-size > 1")
     parser.add_argument("--compile-cache-dir", type=Path,
-                        help="Persistent JAX/XLA compilation cache directory (default: ~/.cache/jax)")
+                        help="Persistent JAX/XLA compilation cache directory (default: <workspace>/.cache/jax)")
     parser.add_argument("--no-compile-cache", action="store_true",
                         help="Disable persistent JAX/XLA compilation cache")
     parser.add_argument("--fast-prefix", action="store_true",
@@ -203,15 +204,16 @@ def main():
         )
     compile_cache_dir = None
     if not args.no_compile_cache:
-        cache_path = (args.compile_cache_dir or (Path.home() / ".cache/jax")).expanduser().resolve()
+        env_cache_dir = os.environ.get("JAX_COMPILATION_CACHE_DIR")
+        if args.compile_cache_dir is not None:
+            cache_path = args.compile_cache_dir.expanduser().resolve()
+        elif env_cache_dir:
+            cache_path = Path(env_cache_dir).expanduser().resolve()
+        else:
+            cache_path = (WORKSPACE / ".cache/jax").resolve()
         cache_path.mkdir(parents=True, exist_ok=True)
         compile_cache_dir = str(cache_path)
-        if args.compile_cache_dir is not None:
-            import os
-            os.environ["JAX_COMPILATION_CACHE_DIR"] = compile_cache_dir
-        else:
-            import os
-            os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", compile_cache_dir)
+        os.environ["JAX_COMPILATION_CACHE_DIR"] = compile_cache_dir
     # Resolve both upstream packages from this checkout, even after moving the workspace.
     sys.path[:0] = [
         str(WORKSPACE / "openpi/src"),
