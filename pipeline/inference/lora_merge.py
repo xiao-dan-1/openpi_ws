@@ -26,7 +26,7 @@ def strip_lora_variants(model_config):
     )
 
 
-def _merge_weight_pair(w, a, b, scale: float = 1.0):
+def _merge_weight_pair(w, a, b, scale: float = 1.0, *, free_inputs: bool = False):
     """Return (w + matmul(a, b) * scale) computed in float32, cast back to w.dtype."""
     if w.ndim < 2 or a.ndim != w.ndim or b.ndim != w.ndim:
         raise ValueError(f"Mismatched dimensions for LoRA merge: w={w.shape}, a={a.shape}, b={b.shape}")
@@ -39,20 +39,43 @@ def _merge_weight_pair(w, a, b, scale: float = 1.0):
         merged = w.astype(np.float32) + np.matmul(a.astype(np.float32), b.astype(np.float32)) * scale_val
         return merged.astype(w.dtype)
 
+    import jax
     import jax.numpy as jnp
 
-    w_arr = jnp.asarray(w)
-    a_arr = jnp.asarray(a)
-    b_arr = jnp.asarray(b)
-    if w_arr.ndim >= 3 and w_arr.shape[0] > 1:
-        # Merge slice-by-slice along the leading scan axis to keep float32 scratch memory small.
-        slices = []
-        for idx in range(w_arr.shape[0]):
-            delta = jnp.matmul(a_arr[idx].astype(jnp.float32), b_arr[idx].astype(jnp.float32)) * scale_val
-            slices.append((w_arr[idx].astype(jnp.float32) + delta).astype(w_arr.dtype))
-        return jnp.stack(slices, axis=0)
-    delta = jnp.matmul(a_arr.astype(jnp.float32), b_arr.astype(jnp.float32)) * scale_val
-    return (w_arr.astype(jnp.float32) + delta).astype(w_arr.dtype)
+    # Compute on CPU when available so GPU VRAM is never forced to hold both unmerged and merged copies.
+    cpu_devices = jax.devices("cpu")
+    target_device = cpu_devices[0] if cpu_devices else None
+    w_src, a_src, b_src = w, a, b
+    if target_device is not None:
+        w_arr = jax.device_put(w, target_device)
+        a_arr = jax.device_put(a, target_device)
+        b_arr = jax.device_put(b, target_device)
+        if free_inputs:
+            for buf in (w_src, a_src, b_src):
+                if hasattr(buf, "delete") and not getattr(buf, "is_deleted", lambda: True)():
+                    buf.delete()
+    else:
+        w_arr = jnp.asarray(w)
+        a_arr = jnp.asarray(a)
+        b_arr = jnp.asarray(b)
+
+    with jax.default_device(target_device) if target_device is not None else _nullcontext():
+        if w_arr.ndim >= 3 and w_arr.shape[0] > 1:
+            slices = []
+            for idx in range(w_arr.shape[0]):
+                delta = jnp.matmul(a_arr[idx].astype(jnp.float32), b_arr[idx].astype(jnp.float32)) * scale_val
+                slices.append((w_arr[idx].astype(jnp.float32) + delta).astype(w_arr.dtype))
+            return jnp.stack(slices, axis=0)
+        delta = jnp.matmul(a_arr.astype(jnp.float32), b_arr.astype(jnp.float32)) * scale_val
+        return (w_arr.astype(jnp.float32) + delta).astype(w_arr.dtype)
+
+
+class _nullcontext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *_exc):
+        return False
 
 
 def _assert_no_lora_keys(tree, prefix: str = ""):
@@ -80,7 +103,7 @@ def _expert_lora_configs(model_config):
     return configs
 
 
-def merge_lora_params(params: dict, model_config):
+def merge_lora_params(params: dict, model_config, *, free_inputs: bool = False):
     """Merge OpenPI Gemma/ActionExpert LoRA parameters into base weights without mutating params."""
     merged = dict(params)
     pali = dict(merged["PaliGemma"])
@@ -111,7 +134,9 @@ def merge_lora_params(params: dict, model_config):
                 if "lora_a" in mod or "lora_b" in mod:
                     if "lora_a" not in mod or "lora_b" not in mod or "w" not in mod:
                         raise ValueError(f"Incomplete attention LoRA parameters in {mod_name}: {list(mod)}")
-                    mod["w"] = _merge_weight_pair(mod["w"], mod.pop("lora_a"), mod.pop("lora_b"), scale=scale)
+                    mod["w"] = _merge_weight_pair(
+                        mod["w"], mod.pop("lora_a"), mod.pop("lora_b"), scale=scale, free_inputs=free_inputs
+                    )
                     attn[mod_name] = mod
                     merged_tensors += 1
 
@@ -133,7 +158,9 @@ def merge_lora_params(params: dict, model_config):
                 if key_a not in mlp or key_b not in mlp or weight_key not in mlp:
                     raise ValueError(f"Incomplete FFN LoRA parameters in {mlp_name}.{weight_key}")
                 # Upstream openpi.models.lora.FeedForward._dot adds dot(dot(x, a), b) with implicit scale 1.0.
-                mlp[weight_key] = _merge_weight_pair(mlp[weight_key], mlp.pop(key_a), mlp.pop(key_b), scale=1.0)
+                mlp[weight_key] = _merge_weight_pair(
+                    mlp[weight_key], mlp.pop(key_a), mlp.pop(key_b), scale=1.0, free_inputs=free_inputs
+                )
                 merged_tensors += 1
 
     _assert_no_lora_keys(merged)
@@ -154,6 +181,7 @@ def apply_lora_merge(policy, model_config):
         return {"enabled": False, "reason": "no_lora_variants"}
 
     import flax.nnx as nnx
+    import jax
     from openpi.shared import nnx_utils
 
     _, state = nnx.split(policy._model)
@@ -163,9 +191,13 @@ def apply_lora_merge(policy, model_config):
     del state
     gc.collect()
 
-    merged_params, info = merge_lora_params(raw_params, model_config)
+    merged_params, info = merge_lora_params(raw_params, model_config, free_inputs=True)
     del raw_params
     gc.collect()
+
+    gpu_devices = jax.devices("gpu")
+    if gpu_devices:
+        merged_params = jax.device_put(merged_params, gpu_devices[0])
 
     merged_config = strip_lora_variants(model_config)
     merged_model = merged_config.load(merged_params, remove_extra_params=False)
