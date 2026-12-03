@@ -19,6 +19,7 @@
 | LIBERO-Plus | `libero_object` / Sensor Noise (`sample=14`, `clean`) | `replan_steps=5`, Numba 内核启用 | **14 / 14 = 100.0%**（单集仿真渲染提速 `12.5×`） | 53.4 s (`15.72 ep/min`) | `outputs/calib_official_lp_obj_noise14` | 已完成 |
 | LIBERO-Plus | 全 4 套件 × 7 维冒烟 (`l1-plus`, 28 eps) | `replan_steps=10`, `clean`, `sample=1` | **23 / 28 = 82.14%** | 67.1 s (`25.05 ep/min`) | `outputs/smoke_l1_plus_replan10` | 已完成 |
 | LIBERO-Plus | 全 4 套件 × 7 维抽样摸底 (`l2-dev`, 140 eps) | `replan_steps=10`, `clean`, `sample=5` | **123 / 140 = 87.86%** | 4.36 min (`32.08 ep/min`) | `outputs/calib_official_lp_l2_dev` | 已完成 |
+| LIBERO-Plus | 全 4 套件 Camera 全量 (`l3-plus-cam`, 1,599 eps) | `replan_steps=5`, `clean`, `seed=7` | **1,185 / 1,599 = 74.11%**（`spatial 74.20%` · `object 90.66%` · `goal 79.17%` · `10 53.46%`） | 90.36 min (`17.70 ep/min`) | `outputs/calib_official_lp_cam_full_clean_r5` | 已完成 |
 | 原版 LIBERO 视频抽检 | `libero_spatial` (`l1-libero --save-videos`, 50 eps) | `replan_steps=5`, `seed=7`, MP4 保存 | **50 / 50 = 100.0%**（生成 20 份有效 MP4，每分片保留末尾 trial，画面正常） | 2.00 min (`25.00 ep/min`) | `outputs/calib_official_video_spotcheck` | 已完成 |
 
 ---
@@ -34,14 +35,15 @@
 
 ### 2.2 LIBERO-Plus 其余 5 个扰动维度 + 剩余套件
 
-目前官方 `pi05_libero` 已确认 `task_classification.json` 全量共 **10,030 条**（`spatial=2402 / object=2518 / goal=2591 / 10=2519`），此前仅跑完 `libero_object` 下的 **Camera Viewpoints (396 条)** 与 **Sensor Noise (14 条)**，以及全 4 套件 × 7 维 `l1-plus`（28 条）。以下其余条目尚未全量跑官方对照：
+目前官方 `pi05_libero` 已确认 `task_classification.json` 全量共 **10,030 条**（`spatial=2402 / object=2518 / goal=2591 / 10=2519`），已完成全 4 套件 **Camera Viewpoints（1,599 条）** 全量校准及 `libero_object` 下的 **Sensor Noise (14 条)**，以下其余条目尚未全量跑官方对照：
 
+- [x] **Camera Viewpoints 全量**（全 4 套件共 **1,599 条**：**1,185 / 1,599 = 74.11%**，`calib_official_lp_cam_full_clean_r5`）
 - [ ] **Objects Layout**（全 4 套件共 **1,525 条**）
 - [ ] **Robot Initial States**（全 4 套件共 **1,550 条**）
 - [ ] **Language Instructions**（全 4 套件共 **1,537 条**，`raw` 与 `clean` 按实验需要选择）
 - [ ] **Light Conditions**（全 4 套件共 **1,142 条**）
 - [ ] **Background Textures**（全 4 套件共 **1,076 条**）
-- [ ] **Sensor Noise 全量**（全 4 套件共 **1,601 条**）+ **`libero_spatial` / `libero_goal` / `libero_10` 的 Camera 全量**（全 4 套件 Camera 共 **1,599 条**，已测 `libero_object` 396 条，余 **1,203 条**）
+- [ ] **Sensor Noise 全量**（全 4 套件共 **1,601 条**）
 
 推荐按“漏斗”节奏执行：
 
