@@ -21,3 +21,6 @@ __pycache__/
 .venv/
 tools/
 *.log
+
+# 本机主机覆盖配置（模板见 HOST.local.example.md）
+HOST.local.md
